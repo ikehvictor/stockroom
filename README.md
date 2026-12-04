@@ -66,7 +66,9 @@ Staging runs from [`render.yaml`](render.yaml), a Render Blueprint. It creates:
 - `stockroom-db`: PostgreSQL;
 - `stockroom-redis`: Redis (Render Key Value), reachable only from our Render services.
 
-Every merge to `main` deploys automatically. On each start, Render applies any new database
+Staging address: <https://stockroom-staging-t0cb.onrender.com> (Render added the `-t0cb`
+suffix to each name). The Blueprint and the service both follow the `develop` branch, so
+every merge to `develop` deploys automatically. On each start, Render applies any new database
 migrations (`prisma migrate deploy`) and then starts the API. Render checks
 `/api/v1/health` and only switches to the new version when it answers OK.
 
@@ -114,8 +116,11 @@ render.yaml                staging services on Render
 
 ## How we work
 
-- Never commit straight to `main`. Make a branch for each task, for example `task/item-master`.
-- Open a pull request and ask one teammate to review it before merging.
+- Never commit straight to `main` or `develop`. Make a branch for each task from `develop`,
+  for example `task/item-master`.
+- Open a pull request into `develop` and ask one teammate to review it before merging. Merging
+  deploys it to staging.
+- `develop` is merged into `main` through a pull request when it is ready to release.
 - Commit from your own GitHub account, in small commits with clear messages.
 - Never commit passwords or keys. Only `api/.env.example` is committed.
 - Record design decisions in `docs/decisions.md`.

@@ -7,7 +7,8 @@ services:
     runtime: node
     plan: free
     region: singapore
-    branch: main
+    # Staging follows the develop branch; main is for releases (decision D-009).
+    branch: develop
     # Dev dependencies are needed to build (TypeScript, Vite, Prisma CLI).
     buildCommand: npm ci --include=dev && npm run build
     # Apply any new database migrations, then start the API.
