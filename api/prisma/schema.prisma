@@ -1,7 +1,11 @@
 // StockRoom database schema.
-// The full data model comes from the approved design document (due 1 Dec).
-// Tenant root plus the first business tables: sites, locations, staff roles
-// and item variants.
+// Organisation tables (company, site, location, app_user, user_site) and the
+// item master tables (category, brand, supplier, unit, item, item_source_key,
+// item_unit), as laid out in design.md.
+//
+// Tenant rule (BRD R3, Annexure A.2): every business record belongs to exactly
+// one company. Child tables point at their parent with (id, company_id), so a
+// row can never reference another company's record.
 
 generator client {
   provider = "prisma-client"
@@ -12,82 +16,374 @@ datasource db {
   provider = "postgresql"
 }
 
-/// A company using StockRoom. Every business record belongs to exactly one
-/// company, and one company can never read another's data (BRD R3, Annexure A.2).
+enum SiteKind {
+  YARD
+  SHOWROOM
+  TRANSIT
+}
+
+enum UserRole {
+  ADMINISTRATOR
+  YARD_SUPERVISOR
+  PURCHASE
+  SHOWROOM_MANAGER
+  SHOWROOM_STAFF
+  VIEWER
+}
+
+/// A company using StockRoom. Already exists in the first migration, so it is
+/// left exactly as it was apart from its new relations.
 model Company {
   id        String   @id @default(uuid())
   name      String
   active    Boolean  @default(true)
   createdAt DateTime @default(now())
 
-  sites        Site[]
-  locations    Location[]
-  staffRoles   StaffRole[]
-  itemVariants ItemVariant[]
+  sites          Site[]
+  locations      Location[]
+  users          AppUser[]
+  userSites      UserSite[]
+  categories     Category[]
+  brands         Brand[]
+  suppliers      Supplier[]
+  items          Item[]
+  itemSourceKeys ItemSourceKey[]
+  itemUnits      ItemUnit[]
+  transfers     Transfer[]
+  transferLines TransferLine[]
+  counts     Count[]
+  countlines CountLine[]
 }
 
-/// A physical site (store, warehouse, yard) run by one company.
+// ---------------------------------------------------------------------------
+// Organisation
+// ---------------------------------------------------------------------------
+
+/// A yard, a showroom, or the TRANSIT site that holds stock on trucks (R19).
 model Site {
-  id        String   @id @default(uuid())
-  companyId String
-  name      String
-  address   String?
-  active    Boolean  @default(true)
-  createdAt DateTime @default(now())
+  id             String   @id @default(uuid())
+  companyId      String   @map("company_id")
+  code           String
+  name           String
+  kind           SiteKind
+  hasWeighbridge Boolean  @default(false) @map("has_weighbridge")
+  active         Boolean  @default(true)
 
   company   Company    @relation(fields: [companyId], references: [id])
+  transfersFrom Transfer[] @relation("TransferFrom")
+  transfersTo   Transfer[] @relation("TransferTo")
   locations Location[]
+  userSites UserSite[]
+  Count     Count[]
 
-  // Lets child tables point at (id, companyId) so a child can never
-  // reference a site that belongs to a different company.
   @@unique([id, companyId])
-  @@unique([companyId, name])
+  @@unique([companyId, code])
+  @@map("site")
 }
 
-/// A storage spot inside a site (aisle, rack, bin, yard bay).
+/// A bay, rack, godown, or a transfer number inside the TRANSIT site (R23).
+/// Every site gets a default location with code MAIN.
 model Location {
-  id        String   @id @default(uuid())
-  companyId String
-  siteId    String
+  id        String  @id @default(uuid())
+  companyId String  @map("company_id")
+  siteId    String  @map("site_id")
   code      String
-  name      String?
-  active    Boolean  @default(true)
-  createdAt DateTime @default(now())
+  active    Boolean @default(true)
 
   company Company @relation(fields: [companyId], references: [id])
-  // Composite key: the site must belong to the same company as the location.
   site    Site    @relation(fields: [siteId, companyId], references: [id, companyId])
+  transitTransfers Transfer[]
+  CountLines CountLine[]
 
+  @@unique([id, companyId])
   @@unique([siteId, code])
   @@index([companyId])
+  @@map("location")
 }
 
-/// A staff role defined by a company (for example manager, storekeeper).
-model StaffRole {
-  id          String   @id @default(uuid())
-  companyId   String
-  name        String
-  description String?
-  createdAt   DateTime @default(now())
+/// One login per person (R1). Switched off with active = false (R4).
+model AppUser {
+  id           String   @id @default(uuid())
+  companyId    String   @map("company_id")
+  name         String
+  login        String   @unique // unique across all companies
+  passwordHash String   @map("password_hash") // argon2id hash, never the password
+  role         UserRole
+  active       Boolean  @default(true)
+
+  company Company    @relation(fields: [companyId], references: [id])
+  sites   UserSite[]
+  countsCounted  Count[] @relation("CountCounter")
+  countsApproved Count[] @relation("CountApprover")
+  loadedTransfers Transfer[]
+
+  @@unique([id, companyId])
+  @@index([companyId])
+  @@map("app_user")
+}
+
+/// Sites where a user may act (R2). Everyone may view all sites.
+model UserSite {
+  companyId String @map("company_id")
+  userId    String @map("user_id")
+  siteId    String @map("site_id")
 
   company Company @relation(fields: [companyId], references: [id])
+  user    AppUser @relation(fields: [userId, companyId], references: [id, companyId])
+  site    Site    @relation(fields: [siteId, companyId], references: [id, companyId])
 
-  @@unique([companyId, name])
+  @@id([userId, siteId])
+  @@index([siteId])
+  @@index([companyId])
+  @@map("user_site")
 }
 
-/// A sellable/stockable item variant, for example "Cement 50 kg bag".
-/// The item code is unique within a company, not globally, so two companies
-/// can use the same code.
-model ItemVariant {
-  id        String   @id @default(uuid())
-  companyId String
-  itemCode  String
+// ---------------------------------------------------------------------------
+// Item master
+// ---------------------------------------------------------------------------
+
+/// The cleaned groups from the item file (about 10).
+model Category {
+  id        String @id @default(uuid())
+  companyId String @map("company_id")
   name      String
-  unit      String?
-  active    Boolean  @default(true)
-  createdAt DateTime @default(now())
+
+  company Company @relation(fields: [companyId], references: [id])
+  items   Item[]
+
+  @@unique([id, companyId])
+  @@unique([companyId, name])
+  @@map("category")
+}
+
+/// Cleaned brand names; the spellings in the file map to one row.
+model Brand {
+  id        String @id @default(uuid())
+  companyId String @map("company_id")
+  name      String
+
+  company Company @relation(fields: [companyId], references: [id])
+  items   Item[]
+
+  @@unique([id, companyId])
+  @@unique([companyId, name])
+  @@map("brand")
+}
+
+/// Cleaned supplier names; the spellings in the file map to one row.
+model Supplier {
+  id        String @id @default(uuid())
+  companyId String @map("company_id")
+  name      String
 
   company Company @relation(fields: [companyId], references: [id])
 
-  @@unique([companyId, itemCode])
+  @@unique([id, companyId])
+  @@unique([companyId, name])
+  @@map("supplier")
+}
+
+/// Units shared by all companies (KG, PCS, M, BAG, BOX, BDL, SQFT, LTR, ...).
+/// File spellings such as NOS, Nos. and PCS map to one code.
+model Unit {
+  code String @id
+  name String
+
+  items     Item[]
+  itemUnits ItemUnit[]
+
+  @@map("unit")
+}
+
+/// An item (R5, R8). The code is unique within a company, so two companies can
+/// use the same code. hsn is text so leading zeros survive.
+model Item {
+  id           String   @id @default(uuid())
+  companyId    String   @map("company_id")
+  code         String
+  name         String
+  categoryId   String   @map("category_id")
+  brandId      String   @map("brand_id")
+  sizeGrade    String?  @map("size_grade")
+  hsn          String?
+  baseUnit     String   @map("base_unit")
+  lengthMm     Int?     @map("length_mm") // set for bars and pipes
+  kgPerM       Decimal? @map("kg_per_m") @db.Decimal(18, 6)
+  minOffcutMm  Int?     @map("min_offcut_mm")
+  tracksPieces Boolean  @default(false) @map("tracks_pieces")
+  active       Boolean  @default(true)
+
+  company    Company         @relation(fields: [companyId], references: [id])
+  category   Category        @relation(fields: [categoryId, companyId], references: [id, companyId])
+  brand      Brand           @relation(fields: [brandId, companyId], references: [id, companyId])
+  baseUnitOf Unit            @relation(fields: [baseUnit], references: [code])
+  units      ItemUnit[]
+  sourceKeys ItemSourceKey[]
+  transferLines TransferLine[]
+  CountLines CountLine[]
+
+  @@unique([id, companyId])
+  @@unique([companyId, code])
+  @@index([categoryId])
+  @@index([brandId])
+  @@map("item")
+}
+
+/// Links each name-and-brand spelling in the item file to one item, so
+/// reloading the file finds the same items (R40).
+model ItemSourceKey {
+  companyId String @map("company_id")
+  sourceKey String @map("source_key")
+  itemId    String @map("item_id")
+
+  company Company @relation(fields: [companyId], references: [id])
+  item    Item    @relation(fields: [itemId, companyId], references: [id, companyId])
+
+  @@id([companyId, sourceKey])
+  @@index([itemId])
+  @@map("item_source_key")
+}
+
+/// Other units of an item (R6). "Base units per this unit", e.g. cement BAG =
+/// 50 kg. For items that track pieces, the unit is defined in pieces instead
+/// (BDL = 10 pieces). Per item, so brands can differ.
+model ItemUnit {
+  companyId     String   @map("company_id")
+  itemId        String   @map("item_id")
+  unitCode      String   @map("unit_code")
+  basePerUnit   Decimal? @map("base_per_unit") @db.Decimal(18, 6)
+  piecesPerUnit Int?     @map("pieces_per_unit")
+
+  company Company @relation(fields: [companyId], references: [id])
+  item    Item    @relation(fields: [itemId, companyId], references: [id, companyId])
+  unit    Unit    @relation(fields: [unitCode], references: [code])
+
+  @@id([itemId, unitCode])
+  @@index([companyId])
+  @@index([unitCode])
+  @@map("item_unit")
+}
+enum TransferStatus {
+  IN_TRANSIT
+  SHORT_OPEN
+  CLOSED
+}
+
+model Transfer {
+  id                Int            @id @default(autoincrement())
+  companyId         String         @map("company_id")
+  number            String
+  fromSiteId        String         @map("from_site_id")
+  toSiteId          String         @map("to_site_id")
+  transitLocationId String         @unique @map("transit_location_id")
+  truckNo           String?        @map("truck_no")
+  driver            String?
+  loadedBy          String?        @map("loaded_by")
+  slipNo            String?        @map("slip_no")
+  status            TransferStatus @default(IN_TRANSIT)
+  weightOutKg       Decimal?       @map("weight_out_kg") @db.Decimal(14, 3)
+  weightInKg        Decimal?       @map("weight_in_kg") @db.Decimal(14, 3)
+  supervisorNote    String?        @map("supervisor_note")
+  dispatchedAt      DateTime       @default(now()) @map("dispatched_at")
+
+  company         Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  fromSite        Site     @relation("TransferFrom", fields: [fromSiteId,companyId], references: [id,companyId], onDelete: Restrict)
+  toSite          Site     @relation("TransferTo", fields: [toSiteId,companyId], references: [id,companyId], onDelete: Restrict)
+  transitLocation Location @relation(fields: [transitLocationId,companyId], references: [id,companyId], onDelete: Restrict)
+  loader          AppUser? @relation(fields: [loadedBy,companyId], references: [id,companyId], onDelete: Restrict)
+  lines           TransferLine[]
+
+  @@unique([id, companyId])
+  @@unique([companyId, number])
+  @@index([companyId, status])
+  @@map("transfer")
+}
+
+model TransferLine {
+  id             Int         @id @default(autoincrement())
+  companyId      String      @map("company_id")
+  transferId     Int         @map("transfer_id")
+  itemId         String         @map("item_id")
+  // TODO: Uncomment when the StockGrade enum is added.
+  // grade       StockGrade  @default(GOOD)
+  lengthMm       Int?        @map("length_mm")
+  qty            Decimal     @db.Decimal(14, 3)
+  pieces         Int?
+  receivedQty    Decimal?    @map("received_qty") @db.Decimal(14, 3)
+  receivedPieces Int?        @map("received_pieces")
+  shortfallQty   Decimal? @map("shortfall_qty") @db.Decimal(14,3)
+  shortReason    String?  @map("short_reason")
+
+  company  Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  transfer Transfer @relation(fields: [transferId,companyId], references: [id,companyId], onDelete: Restrict)
+  item     Item     @relation(fields: [itemId,companyId], references: [id,companyId], onDelete: Restrict)
+
+  @@index([companyId, transferId])
+  @@map("transfer_line")
+}
+enum CountStatus {
+  OPEN
+  SUBMITTED
+  APPROVED
+  REJECTED
+  POSTED
+}
+enum CountScope {
+  LOCATION
+  CATEGORY
+}
+model Count {
+  id             String      @id @default(uuid())
+  companyId      String  @map("company_id")
+  siteId         String   @map("site_id")
+
+  scope          CountScope
+  status         CountStatus @default(OPEN)
+
+  countedBy      String @map("counted_by")
+  approvedBy     String? @map("approved_by")
+
+  createdAt      DateTime    @default(now()) @map("created_at")
+  submittedAt    DateTime? @map("submitted_at")
+  approvedAt     DateTime? @map("approved_at")
+  postedAt       DateTime? @map("posted_at")
+
+  company  Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  site     Site     @relation(fields: [siteId, companyId], references: [id, companyId], onDelete: Restrict)
+  counter  AppUser  @relation("CountCounter", fields: [countedBy, companyId], references: [id, companyId], onDelete: Restrict)
+  approver AppUser? @relation("CountApprover", fields: [approvedBy, companyId], references: [id, companyId], onDelete: Restrict)
+  lines    CountLine[]
+  
+  @@unique([id, companyId])
+  @@index([companyId, siteId, status])
+  @@map("count")
+}
+model CountLine {
+  id              String           @id @default(uuid())
+  companyId       String @map("company_id")
+  countId         String @map("count_id")
+  itemId          String @map("item_id")
+  locationId      String @map("location_id")
+// TODO: Uncomment when the StockGrade enum is added.
+  // grade       StockGrade  @default(GOOD)
+  // grade           StockGrade
+  lengthMm        Decimal? @map("length_mm")         @db.Decimal(10, 2)
+
+  expectedQty     Decimal @map("expected_qty")         @db.Decimal(18, 3)
+  countedQty      Decimal? @map("counted_qty")        @db.Decimal(18, 3)
+
+  expectedPieces  Int? @map("expected_pieces")
+  countedPieces   Int? @map("counted_pieces")
+
+  countedAt       DateTime? @map("counted_at")
+  // reasonCode      CountReasonCode? @map("reason_code")
+
+  company  Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  count    Count    @relation(fields: [countId, companyId], references: [id, companyId], onDelete: Restrict)
+  item     Item     @relation(fields: [itemId, companyId], references: [id, companyId], onDelete: Restrict)
+  location Location @relation(fields: [locationId, companyId], references: [id, companyId], onDelete: Restrict)
+
+  @@index([companyId, countId])
+  @@index([itemId, locationId])
+  @@map("count_line")
 }

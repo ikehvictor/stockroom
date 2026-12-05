@@ -88,6 +88,28 @@ npm run db:migrate -w api
 
 Migration files are stored in [`api/prisma/migrations/`](api/prisma/migrations/).
 
+To prepare a migration for transfer `CHECK` constraints without applying it yet, create it from
+the repository root:
+
+```bash
+npm run db:migrate -w api -- --create-only --name add_transfer_checks
+```
+
+Add the SQL constraints to the generated `migration.sql` after the `transfer_line` table is
+created, then apply the migration with `npm run db:migrate -w api`.
+
+#### Optional: Prisma Studio
+
+With `api/.env` configured and PostgreSQL running, start Prisma Studio from the API directory:
+
+```bash
+cd api
+npx prisma studio
+```
+
+Open the URL printed in the terminal to browse and edit the local database. Stop Prisma Studiog
+with `Ctrl+C`.
+
 ## Folder structure
 
 ```
