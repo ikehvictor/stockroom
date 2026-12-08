@@ -7,12 +7,14 @@ services:
     runtime: node
     plan: free
     region: singapore
-    branch: main
+    # Staging follows the develop branch; main is for releases (decision D-009).
+    branch: develop
     # Dev dependencies are needed to build (TypeScript, Vite, Prisma CLI).
     buildCommand: npm ci --include=dev && npm run build
-    # Apply any new database migrations, then start the API.
-    # The API also serves the built web app from web/dist.
-    startCommand: npm run db:deploy -w api && npm run start -w api
+    # Apply any new database migrations, give the restricted stockroom_app role its login
+    # (APP_DB_PASSWORD), then start the API. The API connects as stockroom_app so row-level
+    # security applies, and also serves the built web app from web/dist.
+    startCommand: npm run db:deploy -w api && npm run db:provision-app-role -w api && npm run db:bootstrap-admin -w api && npm run start -w api
     healthCheckPath: /api/v1/health
     autoDeployTrigger: commit
     envVars:
@@ -29,6 +31,21 @@ services:
           type: keyvalue
           name: stockroom-redis
           property: connectionString
+      # Render generates these once and keeps them; nobody needs to type or see them.
+      # APP_DATABASE_URL is built from DATABASE_URL with user stockroom_app and this password.
+      - key: APP_DB_PASSWORD
+        generateValue: true
+      - key: JWT_SECRET
+        generateValue: true
+      # Render puts one proxy in front of the app; trust it for the caller's IP (login rate limit).
+      - key: TRUST_PROXY_HOPS
+        value: "1"
+      # First Administrator for an empty staging database (bootstrap-admin script). Set in the
+      # Render dashboard: a login and an argon2id HASH of the password, never the password.
+      - key: BOOTSTRAP_ADMIN_LOGIN
+        sync: false
+      - key: BOOTSTRAP_ADMIN_PASSWORD_HASH
+        sync: false
 
   - type: keyvalue
     name: stockroom-redis
