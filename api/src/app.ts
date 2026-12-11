@@ -1,15 +1,13 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
-import express, { type Express, type NextFunction, type Request, type Response } from "express";
-
-function isBodyParseError(err: unknown): boolean {
-  return (
-    typeof err === "object" &&
-    err !== null &&
-    (err as { type?: unknown }).type === "entity.parse.failed"
-  );
-}
-
+import express, { type Express } from "express";
+import { accessLog, errorHandler, requestContext } from "./lib/http-errors.js";
+import { isDatabaseConnectivityError } from "./modules/auth/errors.js";
+import { createAuthRouter, type AuthRouterDeps } from "./modules/auth/routes.js";
+import { createLedgerRouter, type LedgerRouterDeps } from "./modules/ledger/routes.js";
+import { createItemsRouter, type ItemsRouterDeps } from "./modules/items/routes.js";
+import { createImportsRouter, type ImportsRouterDeps } from "./modules/loader/routes.js";
+import { createCountsRouter, type CountsRouterDeps,} from "./modules/counts/routers.js";
 /** A dependency the health check probes. Resolves when up, rejects when down. */
 export type HealthProbe = () => Promise<unknown>;
 
@@ -24,6 +22,24 @@ export interface AppDeps {
    * also serves the website, so staging and production need one address only.
    */
   webDir?: string;
+  /** Optional Module 1 Authentication router dependencies. */
+  auth?: AuthRouterDeps;
+  /** Optional Stock Movement Ledger router dependencies. */
+  ledger?: LedgerRouterDeps;
+  /** Optional read-only item master routes for the web app. */
+  items?: ItemsRouterDeps;
+  /** Optional item file upload for Administrators (design section 6). */
+  imports?: ImportsRouterDeps;
+  /** Write one log line per API request (id, method, path, status, time). */
+  logRequests?: boolean;
+  /** Stock Counts router dependencies. */
+  counts?: CountsRouterDeps;
+  /**
+   * Number of reverse proxies in front of the API (Express "trust proxy"). Render has one,
+   * so the login rate limit sees the caller's IP rather than the proxy's. Leave unset when
+   * the API is reached directly, or callers could fake their IP with X-Forwarded-For.
+   */
+  trustProxyHops?: number;
 }
 
 const PROBE_TIMEOUT_MS = 2000;
@@ -46,15 +62,20 @@ async function probe(check: HealthProbe): Promise<"up" | "down"> {
 export function createApp(deps: AppDeps): Express {
   const app = express();
   app.disable("x-powered-by");
-  app.use(express.json({ limit: "1mb" }));
+  // Request id and error format first, so every answer below carries them.
+  app.use(requestContext());
+  if (deps.logRequests) app.use(accessLog());
+  if (deps.trustProxyHops) app.set("trust proxy", deps.trustProxyHops);
+      app.use(express.json({ limit: "1mb" }));
 
   app.use((req, res, next) => {
     const origin = req.headers.origin;
     if (origin && deps.corsOrigins.includes(origin)) {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Vary", "Origin");
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Idempotency-Key");
       res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+      res.setHeader("Access-Control-Expose-Headers", "X-Request-Id");
     }
     if (req.method === "OPTIONS") {
       res.sendStatus(204);
@@ -77,6 +98,25 @@ export function createApp(deps: AppDeps): Express {
       time: new Date().toISOString(),
     });
   });
+
+  if (deps.auth) {
+    app.use("/api/v1", createAuthRouter(deps.auth));
+  }
+
+  // Mounted before the ledger router, whose auth check applies to every /api/v1 path after it.
+  if (deps.items) {
+    app.use("/api/v1", createItemsRouter(deps.items));
+  }
+
+  if (deps.imports) {
+    app.use("/api/v1", createImportsRouter(deps.imports));
+  }
+  if (deps.counts) {
+  app.use("/api/v1/counts", createCountsRouter(deps.counts));
+}
+  if (deps.ledger) {
+    app.use("/api/v1", createLedgerRouter(deps.ledger));
+  }
 
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "not_found" });
@@ -112,19 +152,8 @@ export function createApp(deps: AppDeps): Express {
     res.status(404).json({ error: "not_found" });
   });
 
-  // Last in the chain: always answer in JSON and never leak a stack trace.
-  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
-    if (res.headersSent) {
-      next(err);
-      return;
-    }
-    if (isBodyParseError(err)) {
-      res.status(400).json({ error: "invalid_json" });
-      return;
-    }
-    console.error(err);
-    res.status(500).json({ error: "internal_error" });
-  });
+  // Last in the chain: always answer in the error format and never leak a stack trace.
+  app.use(errorHandler(isDatabaseConnectivityError));
 
   return app;
 }

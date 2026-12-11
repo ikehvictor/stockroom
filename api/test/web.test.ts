@@ -41,7 +41,7 @@ describe("serving the web app", () => {
   it("returns a JSON 404 for any missing file", async () => {
     const res = await request(app(webDir)).get("/missing.png");
     expect(res.status).toBe(404);
-    expect(res.body).toEqual({ error: "not_found" });
+    expect(res.body).toMatchObject({ error: "not_found" });
   });
 
   it("makes browsers recheck the home page and other top-level files", async () => {
@@ -63,7 +63,7 @@ describe("serving the web app", () => {
   it("keeps unknown API routes as JSON 404s", async () => {
     const res = await request(app(webDir)).get("/api/v1/nope");
     expect(res.status).toBe(404);
-    expect(res.body).toEqual({ error: "not_found" });
+    expect(res.body).toMatchObject({ error: "not_found" });
   });
 
   it("still answers the health check", async () => {

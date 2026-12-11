@@ -3,9 +3,11 @@ import { copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { type Job, Queue, QueueEvents, Worker } from "bullmq";
 import type { Redis } from "ioredis";
-import { readItemFile } from "./item-file.js";
+import type { PrismaClient } from "../../generated/prisma/client.js";
+import { ItemFileError, readItemFile } from "./item-file.js";
 import { toReportCsv } from "./report.js";
 import { applyRules, summarise, type LoadSummary } from "./rules.js";
+import { SaveItemsError, saveItems, type SaveItemsResult } from "./save.js";
 
 /** The BullMQ queue that loads the client's item file (design section 6). */
 export const ITEM_FILE_QUEUE = "item-file";
@@ -19,29 +21,43 @@ export interface LoaderFolders {
 export interface ItemFileJobData {
   /** Name of a file in the upload folder: its SHA-256 plus ".xlsx". Nothing else is accepted. */
   fileName: string;
+  /** The company the items are saved for. */
+  companyId: string;
+}
+
+/** What the worker needs besides the job: where files live and the owner database connection. */
+export interface LoaderDeps extends LoaderFolders {
+  prisma: PrismaClient;
+  /** BullMQ key prefix. Tests use their own, so a running API's worker never takes their jobs. */
+  queuePrefix?: string;
 }
 
 export interface ItemFileJobResult {
   fileSha256: string;
   reportPath: string;
   summary: LoadSummary;
+  saved: SaveItemsResult;
 }
 
 const UPLOAD_NAME = /^([a-f0-9]{64})\.xlsx$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export class ItemFileJobError extends Error {}
 
 /**
- * Reads an uploaded file, applies the load rules and writes the row report.
- * It changes nothing else, so running it twice on the same file gives the same
- * report at the same path (BRD R40). Saving items and opening stock is added
- * once the item and ledger tables exist.
+ * Reads an uploaded file, applies the load rules, saves the items (see save.ts) and
+ * writes the row report. Running it twice on the same file gives the same report at
+ * the same path and creates no second copy of any item (BRD R40). Opening stock is
+ * held until the marked yard file arrives (D-009).
  */
-export async function runItemFileLoad(data: ItemFileJobData, folders: LoaderFolders): Promise<ItemFileJobResult> {
+export async function runItemFileLoad(data: ItemFileJobData, deps: LoaderDeps): Promise<ItemFileJobResult> {
   // A job only names a file; the worker decides the folder, so a job can't point it anywhere else.
   const match = UPLOAD_NAME.exec(data.fileName);
   if (!match) throw new ItemFileJobError(`Not an uploaded item file name: "${data.fileName}"`);
-  const file = await readFile(path.join(folders.uploadDir, data.fileName));
+  if (typeof data.companyId !== "string" || !UUID.test(data.companyId)) {
+    throw new ItemFileJobError("The load does not name a company");
+  }
+  const file = await readFile(path.join(deps.uploadDir, data.fileName));
   const fileSha256 = createHash("sha256").update(file).digest("hex");
   if (fileSha256 !== match[1]) throw new ItemFileJobError("The uploaded file has changed since it was uploaded");
 
@@ -58,13 +74,15 @@ export async function runItemFileLoad(data: ItemFileJobData, folders: LoaderFold
     throw new ItemFileJobError(`Row report does not account for every row exactly once: ${JSON.stringify(summary)}`);
   }
 
-  await mkdir(folders.reportDir, { recursive: true });
-  const reportPath = path.join(folders.reportDir, `item-file-${fileSha256.slice(0, 12)}.csv`);
+  const reportPath = reportPathFor(fileSha256, deps.reportDir, data.companyId);
+  // Saved first, in one transaction, so a report only ever exists for a load that was saved.
+  const saved = await saveItems(deps.prisma, data.companyId, results);
+  await mkdir(path.dirname(reportPath), { recursive: true });
   // Write to a temporary file and rename it, so a reader never sees half a report.
   const temporary = `${reportPath}.${randomUUID()}.tmp`;
   await writeFile(temporary, toReportCsv(results, summary));
   await rename(temporary, reportPath);
-  return { fileSha256, reportPath, summary };
+  return { fileSha256, reportPath, summary, saved };
 }
 
 /** Copies a file into the upload folder under its SHA-256 name and returns that name. */
@@ -74,6 +92,22 @@ export async function storeUpload(sourcePath: string, uploadDir: string): Promis
   await mkdir(uploadDir, { recursive: true });
   await copyFile(sourcePath, path.join(uploadDir, fileName));
   return fileName;
+}
+
+/** Writes uploaded bytes into the upload folder under their SHA-256 name and returns that name. */
+export async function storeUploadBytes(file: Buffer, uploadDir: string): Promise<string> {
+  const fileName = `${createHash("sha256").update(file).digest("hex")}.xlsx`;
+  await mkdir(uploadDir, { recursive: true });
+  const target = path.join(uploadDir, fileName);
+  const temporary = `${target}.${randomUUID()}.tmp`;
+  await writeFile(temporary, file);
+  await rename(temporary, target);
+  return fileName;
+}
+
+/** The row report's path for a company's load of a file. Each company has its own folder. */
+export function reportPathFor(fileSha256: string, reportDir: string, companyId: string): string {
+  return path.join(reportDir, companyId, `item-file-${fileSha256.slice(0, 12)}.csv`);
 }
 
 function logErrors(source: string) {
@@ -87,8 +121,8 @@ function logErrors(source: string) {
   };
 }
 
-export function createItemFileQueue(connection: Redis): Queue<ItemFileJobData, ItemFileJobResult> {
-  const queue = new Queue<ItemFileJobData, ItemFileJobResult>(ITEM_FILE_QUEUE, { connection });
+export function createItemFileQueue(connection: Redis, prefix?: string): Queue<ItemFileJobData, ItemFileJobResult> {
+  const queue = new Queue<ItemFileJobData, ItemFileJobResult>(ITEM_FILE_QUEUE, { connection, prefix });
   // Without a listener, a dropped Redis connection would crash the process.
   queue.on("error", logErrors("item-file queue"));
   return queue;
@@ -96,16 +130,27 @@ export function createItemFileQueue(connection: Redis): Queue<ItemFileJobData, I
 
 export function createItemFileWorker(
   connection: Redis,
-  folders: LoaderFolders,
+  deps: LoaderDeps,
 ): Worker<ItemFileJobData, ItemFileJobResult> {
   // One load at a time, so two runs never write the same items at once.
   const worker = new Worker<ItemFileJobData, ItemFileJobResult>(
     ITEM_FILE_QUEUE,
-    (job: Job<ItemFileJobData, ItemFileJobResult>) => runItemFileLoad(job.data, folders),
-    { connection, concurrency: 1 },
+    (job: Job<ItemFileJobData, ItemFileJobResult>) => runItemFileLoad(job.data, deps).catch(explainFailure),
+    { connection, concurrency: 1, prefix: deps.queuePrefix },
   );
   worker.on("error", logErrors("item-file worker"));
   return worker;
+}
+
+/**
+ * A failed job's message reaches whoever started the load (the upload route shows it to the
+ * Administrator), so only our own file errors pass through. Anything else, such as a database
+ * error, is logged here and replaced with a plain message.
+ */
+function explainFailure(err: unknown): never {
+  if (err instanceof ItemFileError || err instanceof ItemFileJobError || err instanceof SaveItemsError) throw err;
+  console.error(`[item-file worker] load failed: ${err instanceof Error ? err.message : String(err)}`);
+  throw new Error("The load failed on the server; see the server log. Loading the file again is safe.");
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
@@ -128,11 +173,12 @@ export async function loadItemFileAndWait(
   connect: ConnectionFactory,
   data: ItemFileJobData,
   timeoutMs = 10 * 60_000,
+  queuePrefix?: string,
 ): Promise<ItemFileJobResult> {
   const queueConnection = connect();
   const eventsConnection = connect();
-  const queue = createItemFileQueue(queueConnection);
-  const events = new QueueEvents(ITEM_FILE_QUEUE, { connection: eventsConnection });
+  const queue = createItemFileQueue(queueConnection, queuePrefix);
+  const events = new QueueEvents(ITEM_FILE_QUEUE, { connection: eventsConnection, prefix: queuePrefix });
   events.on("error", logErrors("item-file events"));
   const deadline = Date.now() + timeoutMs;
   const remaining = () => Math.max(deadline - Date.now(), 1);

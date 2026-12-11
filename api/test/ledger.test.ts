@@ -1,0 +1,573 @@
+import request from "supertest";
+import { describe, expect, it, vi } from "vitest";
+import { createApp, type HealthProbe } from "../src/app.js";
+import {
+  MovementType,
+  SiteKind,
+  StockGrade,
+  UserRole,
+  type Prisma,
+  type PrismaClient,
+} from "../src/generated/prisma/client.js";
+import {
+  getMovementById,
+  getStockOnHand,
+  listMovements,
+  postMovement,
+  runLedgerTransaction,
+} from "../src/modules/ledger/service.js";
+import {
+  LedgerBusyError,
+  LedgerForbiddenError,
+  LedgerNotFoundError,
+  LedgerValidationError,
+  parseExactDecimal,
+} from "../src/modules/ledger/types.js";
+
+const up: HealthProbe = async () => "ok";
+const fakePrisma = {} as PrismaClient;
+
+describe("parseExactDecimal", () => {
+  it("parses exact decimal values up to 3 decimal places without float drift", () => {
+    expect(parseExactDecimal("123.456", { allowNegative: true, allowZero: false, maxScale: 3, field: "qty" }).toFixed()).toBe("123.456");
+    expect(parseExactDecimal(-20, { allowNegative: true, allowZero: false, maxScale: 3, field: "qty" }).toFixed()).toBe("-20");
+  });
+
+  it("rejects zero, invalid numbers, and >3 decimal places", () => {
+    expect(() =>
+      parseExactDecimal("0", { allowNegative: true, allowZero: false, maxScale: 3, field: "qty" }),
+    ).toThrow(LedgerValidationError);
+    expect(() =>
+      parseExactDecimal("1.2345", { allowNegative: true, allowZero: false, maxScale: 3, field: "qty" }),
+    ).toThrow(LedgerValidationError);
+    expect(() =>
+      parseExactDecimal("not-a-number", { allowNegative: true, allowZero: false, maxScale: 3, field: "qty" }),
+    ).toThrow(LedgerValidationError);
+  });
+});
+
+describe("ledger route security and append-only surface", () => {
+  it("excludes movements containing lines in the caller's blind count scope", async () => {
+    const findMany = vi.fn(async () => []);
+    const mockTx = {
+      count: {
+        findMany: vi.fn(async () => [
+          { siteId: "site-1", locationId: null, categoryId: "category-1" },
+          { siteId: "site-2", locationId: null, categoryId: null },
+        ]),
+      },
+      movement: { findMany },
+    } as unknown as Prisma.TransactionClient;
+
+    await listMovements(mockTx, {
+      companyId: "comp-1",
+      userId: "counter-1",
+      role: UserRole.ADMINISTRATOR,
+    });
+
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          AND: [
+            {
+              NOT: {
+                lines: {
+                  some: {
+                    OR: [
+                      { siteId: "site-1", item: { categoryId: "category-1" } },
+                      { siteId: "site-2" },
+                    ],
+                  },
+                },
+              },
+            },
+          ],
+        }),
+      }),
+    );
+  });
+
+  it("returns not found for a movement containing a line in the caller's blind scope", async () => {
+    const mockTx = {
+      movement: {
+        findUnique: vi.fn(async () => ({
+          id: "movement-1",
+          lines: [{ siteId: "site-1" }],
+        })),
+      },
+      count: {
+        findMany: vi.fn(async () => [
+          { siteId: "site-1", locationId: "location-1", categoryId: null },
+        ]),
+      },
+      movementLine: { count: vi.fn(async () => 1) },
+    } as unknown as Prisma.TransactionClient;
+
+    await expect(
+      getMovementById(mockTx, {
+        companyId: "comp-1",
+        userId: "counter-1",
+        role: UserRole.ADMINISTRATOR,
+      }, "movement-1"),
+    ).rejects.toBeInstanceOf(LedgerNotFoundError);
+  });
+
+  it("fails closed with 501 when authentication middleware is not configured", async () => {
+    const app = createApp({
+      corsOrigins: [],
+      probes: { database: up, redis: up },
+      ledger: { prisma: fakePrisma },
+    });
+
+    const res = await request(app).get("/api/v1/stock?productId=item-1");
+    expect(res.status).toBe(501);
+    expect(res.body).toMatchObject({ error: "authentication_not_configured" });
+  });
+
+  it("fails closed with 401 when authenticate middleware does not set auth context", async () => {
+    const app = createApp({
+      corsOrigins: [],
+      probes: { database: up, redis: up },
+      ledger: {
+        prisma: fakePrisma,
+        authenticate: (_req, _res, next) => next(),
+      },
+    });
+
+    const res = await request(app).post("/api/v1/movements").send({
+      type: MovementType.OPENING,
+      itemId: "item-1",
+      siteId: "site-1",
+      qty: "10",
+    });
+    expect(res.status).toBe(401);
+    expect(res.body).toMatchObject({ error: "unauthorized" });
+  });
+
+  it("fails closed with 503 when ledger prisma is null or DB connectivity fails", async () => {
+    const appNullDb = createApp({
+      corsOrigins: [],
+      probes: { database: up, redis: up },
+      ledger: {
+        prisma: null,
+        authenticate: (_req, res, next) => {
+          (res.locals as { auth?: unknown }).auth = {
+            companyId: "comp-1",
+            userId: "user-1",
+            role: UserRole.ADMINISTRATOR,
+          };
+          next();
+        },
+      },
+    });
+
+    const resNull = await request(appNullDb).get("/api/v1/stock?productId=item-1");
+    expect(resNull.status).toBe(503);
+    expect(resNull.body.error).toBe("authentication_not_configured");
+
+    const connDownPrisma = {
+      $transaction: vi.fn(async () => {
+        throw Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:5432"), {
+          code: "ECONNREFUSED",
+        });
+      }),
+    } as unknown as PrismaClient;
+
+    const appDownDb = createApp({
+      corsOrigins: [],
+      probes: { database: up, redis: up },
+      ledger: {
+        prisma: connDownPrisma,
+        authenticate: (_req, res, next) => {
+          (res.locals as { auth?: unknown }).auth = {
+            companyId: "comp-1",
+            userId: "user-1",
+            role: UserRole.ADMINISTRATOR,
+          };
+          next();
+        },
+      },
+    });
+
+    const resDown = await request(appDownDb).get("/api/v1/stock?productId=item-1");
+    expect(resDown.status).toBe(503);
+    expect(resDown.body.error).toBe("service_unavailable");
+  });
+
+  it("rejects client attempts to spoof userId, actorId, companyId, or createdAt", async () => {
+    const app = createApp({
+      corsOrigins: [],
+      probes: { database: up, redis: up },
+      ledger: {
+        prisma: fakePrisma,
+        authenticate: (_req, res, next) => {
+          (res.locals as { auth?: unknown }).auth = {
+            companyId: "comp-1",
+            userId: "user-1",
+            role: UserRole.ADMINISTRATOR,
+          };
+          next();
+        },
+      },
+    });
+
+    for (const spoofed of [
+      { userId: "other-user" },
+      { actorId: "other-user" },
+      { actor: "other-user" },
+      { companyId: "other-company" },
+      { createdAt: "2020-01-01T00:00:00.000Z" },
+    ]) {
+      const res = await request(app)
+        .post("/api/v1/movements")
+        .send({
+          type: MovementType.OPENING,
+          itemId: "item-1",
+          siteId: "site-1",
+          qty: "10",
+          ...spoofed,
+        });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe("spoofed_field_not_allowed");
+    }
+  });
+
+  it("exposes no PUT, PATCH, or DELETE routes for movements", async () => {
+    const app = createApp({
+      corsOrigins: [],
+      probes: { database: up, redis: up },
+      ledger: {
+        prisma: fakePrisma,
+        authenticate: (_req, res, next) => {
+          (res.locals as { auth?: unknown }).auth = {
+            companyId: "comp-1",
+            userId: "user-1",
+            role: UserRole.ADMINISTRATOR,
+          };
+          next();
+        },
+      },
+    });
+
+    for (const method of ["put", "patch", "delete"] as const) {
+      const byId = await request(app)[method]("/api/v1/movements/mov-1").send({ qty: "999" });
+      expect(byId.status).toBe(404);
+      expect(byId.body).toMatchObject({ error: "not_found" });
+
+      const root = await request(app)[method]("/api/v1/movements").send({ qty: "999" });
+      expect(root.status).toBe(404);
+      expect(root.body).toMatchObject({ error: "not_found" });
+    }
+  });
+
+  it("requires productId on GET /api/v1/stock", async () => {
+    const app = createApp({
+      corsOrigins: [],
+      probes: { database: up, redis: up },
+      ledger: {
+        prisma: fakePrisma,
+        authenticate: (_req, res, next) => {
+          (res.locals as { auth?: unknown }).auth = {
+            companyId: "comp-1",
+            userId: "user-1",
+            role: UserRole.VIEWER,
+          };
+          next();
+        },
+      },
+    });
+
+    const res = await request(app).get("/api/v1/stock");
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe("invalid_query");
+  });
+
+  it("rejects public COUNT_ADJUST movement requests", async () => {
+    const app = createApp({
+      corsOrigins: [],
+      probes: { database: up, redis: up },
+      ledger: {
+        prisma: fakePrisma,
+        authenticate: (_req, res, next) => {
+          (res.locals as { auth?: unknown }).auth = {
+            companyId: "comp-1",
+            userId: "admin-1",
+            role: UserRole.ADMINISTRATOR,
+          };
+          next();
+        },
+      },
+    });
+
+    const res = await request(app).post("/api/v1/movements").send({
+      type: MovementType.COUNT_ADJUST,
+      lines: [{ itemId: "item-1", siteId: "site-1", locationId: "location-1", qty: "1" }],
+    });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe("count_adjust_via_counts_only");
+  });
+
+  it("hides counted locations from stock totals and buckets but supports internal count snapshots", async () => {
+    const rows = [
+      {
+        item_id: "item-1",
+        site_id: "site-1",
+        location_id: "location-1",
+        grade: StockGrade.GOOD,
+        length_mm: 0,
+        qty: "7",
+        pieces: 0,
+      },
+      {
+        item_id: "item-1",
+        site_id: "site-1",
+        location_id: "location-2",
+        grade: StockGrade.GOOD,
+        length_mm: 0,
+        qty: "5",
+        pieces: 0,
+      },
+    ];
+    const mockTx = {
+      item: {
+        findUnique: vi.fn(async () => ({
+          id: "item-1",
+          code: "ITM-1",
+          name: "Steel",
+          baseUnit: "KG",
+          tracksPieces: false,
+          categoryId: "category-1",
+        })),
+      },
+      site: {
+        findUnique: vi.fn(async () => ({ id: "site-1", kind: SiteKind.YARD, active: true })),
+        findMany: vi.fn(async () => [
+          { id: "site-1", code: "YARD", name: "Yard", kind: SiteKind.YARD },
+        ]),
+      },
+      location: {
+        findMany: vi.fn(async () => [
+          { id: "location-1", code: "A" },
+          { id: "location-2", code: "B" },
+        ]),
+      },
+      count: {
+        findMany: vi.fn(async () => [
+          { siteId: "site-1", locationId: "location-1", categoryId: null },
+        ]),
+      },
+      $queryRaw: vi.fn(async () => rows),
+    } as unknown as Prisma.TransactionClient;
+    const ctx = {
+      companyId: "comp-1",
+      userId: "counter-1",
+      role: UserRole.VIEWER,
+      allowedSiteIds: ["site-1"],
+    };
+
+    const hidden = await getStockOnHand(mockTx, ctx, { productId: "item-1", siteId: "site-1" });
+    expect(hidden).toMatchObject({
+      available: "5",
+      hiddenBuckets: 1,
+      buckets: [{ locationId: "location-2", qty: "5" }],
+      bySite: [{ good: "5", available: "5" }],
+    });
+
+    const countSnapshot = await getStockOnHand(
+      mockTx,
+      ctx,
+      { productId: "item-1", siteId: "site-1" },
+      { skipCountBlinding: true },
+    );
+    expect(countSnapshot.available).toBe("12");
+    expect(countSnapshot.hiddenBuckets).toBe(0);
+    expect(countSnapshot.buckets).toHaveLength(2);
+  });
+
+  it("hides every bucket in a category count and targetless legacy count", async () => {
+    const rows = [
+      {
+        item_id: "item-1",
+        site_id: "site-1",
+        location_id: "location-1",
+        grade: StockGrade.GOOD,
+        length_mm: 0,
+        qty: "7",
+        pieces: 0,
+      },
+    ];
+    let scopes = [{ siteId: "site-1", locationId: null as string | null, categoryId: "category-1" as string | null }];
+    const mockTx = {
+      item: {
+        findUnique: vi.fn(async () => ({
+          id: "item-1",
+          code: "ITM-1",
+          name: "Steel",
+          baseUnit: "KG",
+          tracksPieces: false,
+          categoryId: "category-1",
+        })),
+      },
+      site: {
+        findUnique: vi.fn(async () => ({ id: "site-1", kind: SiteKind.YARD, active: true })),
+        findMany: vi.fn(async () => [
+          { id: "site-1", code: "YARD", name: "Yard", kind: SiteKind.YARD },
+        ]),
+      },
+      location: {
+        findMany: vi.fn(async () => [{ id: "location-1", code: "A" }]),
+      },
+      count: {
+        findMany: vi.fn(async () => scopes),
+      },
+      $queryRaw: vi.fn(async () => rows),
+    } as unknown as Prisma.TransactionClient;
+    const ctx = {
+      companyId: "comp-1",
+      userId: "counter-1",
+      role: UserRole.VIEWER,
+      allowedSiteIds: ["site-1"],
+    };
+
+    const hidden = await getStockOnHand(mockTx, ctx, { productId: "item-1", siteId: "site-1" });
+    expect(hidden.available).toBe("0");
+    expect(hidden.hiddenBuckets).toBe(1);
+    expect(hidden.buckets).toHaveLength(0);
+
+    scopes = [{ siteId: "site-1", locationId: null, categoryId: null }];
+    const legacyHidden = await getStockOnHand(mockTx, ctx, { productId: "item-1", siteId: "site-1" });
+    expect(legacyHidden.hiddenBuckets).toBe(1);
+    expect(legacyHidden.buckets).toHaveLength(0);
+  });
+
+  it("omits available stock from insufficient-stock details inside an active count scope", async () => {
+    const mockTx = {
+      appUser: {
+        findUnique: vi.fn(async () => ({ id: "user-1", active: true })),
+      },
+      item: {
+        findMany: vi.fn(async () => [
+          { id: "item-1", tracksPieces: false, active: true, categoryId: "category-1" },
+        ]),
+      },
+      site: {
+        findMany: vi.fn(async () => [{ id: "site-1", kind: SiteKind.YARD, active: true }]),
+      },
+      location: {
+        findMany: vi.fn(async () => [{ id: "location-1", siteId: "site-1", active: true }]),
+      },
+      count: {
+        findMany: vi.fn(async () => [
+          { siteId: "site-1", locationId: "location-1", categoryId: null },
+        ]),
+      },
+      $executeRaw: vi.fn(async () => 1),
+      $queryRaw: vi.fn(async () => [
+        { id: "balance-1", qty: "2", pieces: 0, tracks_pieces: false, version: 0 },
+      ]),
+    } as unknown as Prisma.TransactionClient;
+
+    await expect(
+      postMovement(mockTx, {
+        companyId: "comp-1",
+        userId: "user-1",
+        role: UserRole.YARD_SUPERVISOR,
+        allowedSiteIds: ["site-1"],
+      }, {
+        type: MovementType.ISSUE,
+        lines: [{
+          itemId: "item-1",
+          siteId: "site-1",
+          locationId: "location-1",
+          qty: "-5",
+        }],
+      }),
+    ).rejects.toMatchObject({
+      code: "insufficient_stock",
+      details: { available: null },
+    });
+  });
+
+  it("executes runLedgerTransaction via withCompany and maps lock contention to LedgerBusyError", async () => {
+    const executed: string[] = [];
+    const fakeTx = {
+      $queryRaw: vi.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        executed.push(`${strings.join("$1")}:${String(values[0])}`);
+        return [{ set_config: values[0] }];
+      }),
+    } as unknown as Prisma.TransactionClient;
+
+    const mockPrisma = {
+      $transaction: vi.fn(async (fn: (tx: Prisma.TransactionClient) => Promise<unknown>) => fn(fakeTx)),
+    } as unknown as PrismaClient;
+
+    const out = await runLedgerTransaction(mockPrisma, "comp-xyz", async () => "ok");
+    expect(out).toBe("ok");
+    expect(executed[0]).toContain("set_config('app.company_id', $1, true):comp-xyz");
+
+    const busyPrisma = {
+      $transaction: vi.fn(async () => {
+        throw { code: "P2028", message: "Transaction timeout" };
+      }),
+    } as unknown as PrismaClient;
+
+    await expect(runLedgerTransaction(busyPrisma, "comp-xyz", async () => "x")).rejects.toBeInstanceOf(
+      LedgerBusyError,
+    );
+  });
+
+  it("never treats missing allowedSiteIds as unrestricted for non-ADMIN read or write operations", async () => {
+    const mockTx = {
+      appUser: {
+        findUnique: vi.fn(async () => ({ id: "user-1", active: true })),
+      },
+      item: {
+        findMany: vi.fn(async () => [{ id: "item-1", tracksPieces: false, active: true }]),
+        findUnique: vi.fn(async () => ({
+          id: "item-1",
+          code: "ITM-1",
+          name: "Steel",
+          baseUnit: "KG",
+          tracksPieces: false,
+        })),
+      },
+      site: {
+        findMany: vi.fn(async () => [{ id: "site-1", kind: SiteKind.YARD, active: true }]),
+        findUnique: vi.fn(async () => ({ id: "site-1", kind: SiteKind.YARD, active: true })),
+      },
+      movement: {
+        findUnique: vi.fn(async () => ({
+          id: "mov-1",
+          lines: [{ siteId: "site-1" }],
+        })),
+      },
+    } as unknown as Prisma.TransactionClient;
+
+    const ctxWithoutSites = {
+      companyId: "comp-1",
+      userId: "user-1",
+      role: UserRole.YARD_SUPERVISOR,
+      // allowedSiteIds intentionally omitted
+    };
+
+    await expect(
+      postMovement(mockTx, ctxWithoutSites, {
+        type: MovementType.OPENING,
+        lines: [{ itemId: "item-1", siteId: "site-1", qty: "10" }],
+      }),
+    ).rejects.toBeInstanceOf(LedgerForbiddenError);
+
+    await expect(
+      getStockOnHand(mockTx, ctxWithoutSites, { productId: "item-1", siteId: "site-1" }),
+    ).rejects.toBeInstanceOf(LedgerForbiddenError);
+
+    await expect(
+      listMovements(mockTx, ctxWithoutSites, { siteId: "site-1" }),
+    ).rejects.toBeInstanceOf(LedgerForbiddenError);
+
+    await expect(
+      getMovementById(mockTx, ctxWithoutSites, "mov-1"),
+    ).rejects.toBeInstanceOf(LedgerForbiddenError);
+  });
+});

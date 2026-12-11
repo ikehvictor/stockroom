@@ -1,0 +1,169 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  CountScope,
+  CountStatus,
+  StockGrade,
+  UserRole,
+  type Prisma,
+  type PrismaClient,
+} from "../src/generated/prisma/client.js";
+import type { AuthContext } from "../src/modules/ledger/types.js";
+
+const mocks = vi.hoisted(() => ({
+  withCompany: vi.fn(),
+  countLinesByState: vi.fn(),
+  createOpenCount: vi.fn(),
+  findCountSummary: vi.fn(),
+  findItemsByIds: vi.fn(),
+  findLocationsAtSite: vi.fn(),
+  insertCountLines: vi.fn(),
+  listBlindLines: vi.fn(),
+  listCountLineKeys: vi.fn(),
+  listCounts: vi.fn(),
+  lockCountById: vi.fn(),
+  listLineRecords: vi.fn(),
+  markApprovedAndPosted: vi.fn(),
+  markPosted: vi.fn(),
+  markRejected: vi.fn(),
+  markSubmitted: vi.fn(),
+  postMovement: vi.fn(),
+}));
+
+vi.mock("../src/lib/with-company.js", () => ({
+  withCompany: mocks.withCompany,
+}));
+
+vi.mock("../src/modules/counts/repository.js", () => ({
+  countLinesByState: mocks.countLinesByState,
+  createOpenCount: mocks.createOpenCount,
+  findCountSummary: mocks.findCountSummary,
+  findItemsByIds: mocks.findItemsByIds,
+  findLocationsAtSite: mocks.findLocationsAtSite,
+  insertCountLines: mocks.insertCountLines,
+  listBlindLines: mocks.listBlindLines,
+  listCountLineKeys: mocks.listCountLineKeys,
+  listCounts: mocks.listCounts,
+  listLineRecords: mocks.listLineRecords,
+  lockCountById: mocks.lockCountById,
+  markApprovedAndPosted: mocks.markApprovedAndPosted,
+  markPosted: mocks.markPosted,
+  markRejected: mocks.markRejected,
+  markSubmitted: mocks.markSubmitted,
+}));
+
+vi.mock("../src/modules/ledger/service.js", () => ({
+  getStockOnHand: vi.fn(),
+  postMovement: mocks.postMovement,
+}));
+
+import { createCountService } from "../src/modules/counts/service.js";
+
+describe("approveCount", () => {
+  const tx = { $queryRaw: vi.fn() } as unknown as Prisma.TransactionClient;
+  const appPrisma = { $transaction: vi.fn() } as unknown as PrismaClient;
+  const auth = {
+    companyId: "company-1",
+    userId: "approver-1",
+    role: UserRole.ADMINISTRATOR,
+    allowedSiteIds: ["site-1"],
+  } as AuthContext;
+  const summary = {
+    id: "count-1",
+    siteId: "site-1",
+    scope: CountScope.LOCATION,
+    locationId: "location-1",
+    categoryId: null,
+    status: CountStatus.POSTED,
+    countedBy: "counter-1",
+    approvedBy: "approver-1",
+    rejectedBy: null,
+    rejectionReason: null,
+    createdAt: new Date().toISOString(),
+    submittedAt: new Date().toISOString(),
+    approvedAt: new Date().toISOString(),
+    rejectedAt: null,
+    postedAt: new Date().toISOString(),
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.withCompany.mockImplementation(
+      async (
+        _prisma: PrismaClient,
+        _companyId: string,
+        callback: (transaction: Prisma.TransactionClient) => Promise<unknown>,
+      ) => callback(tx),
+    );
+    mocks.lockCountById.mockResolvedValue({
+      id: "count-1",
+      site_id: "site-1",
+      scope: CountScope.LOCATION,
+      location_id: "location-1",
+      category_id: null,
+      status: CountStatus.SUBMITTED,
+      counted_by: "counter-1",
+      approved_by: null,
+    });
+    mocks.listLineRecords.mockResolvedValue([
+      {
+        id: "line-1",
+        itemId: "item-1",
+        itemCode: "ITEM-1",
+        itemName: "Item 1",
+        tracksPieces: false,
+        locationId: "location-1",
+        locationCode: "MAIN",
+        grade: StockGrade.GOOD,
+        lengthMm: 0,
+        expectedQty: "100",
+        countedQty: "101",
+        expectedPieces: null,
+        countedPieces: null,
+        countedAt: new Date(),
+      },
+    ]);
+    mocks.markApprovedAndPosted.mockResolvedValue(summary);
+    mocks.markPosted.mockResolvedValue(summary);
+    mocks.postMovement.mockResolvedValue({
+      movement: { id: "movement-1" },
+      changedEvents: [],
+    });
+  });
+
+  it("posts the approved variance and marks the count posted in the same transaction", async () => {
+    const service = createCountService({ appPrisma });
+
+    await expect(service.approveCount(auth, "count-1")).resolves.toEqual(summary);
+
+    expect(mocks.withCompany).toHaveBeenCalledTimes(1);
+    expect(mocks.postMovement).toHaveBeenCalledWith(
+      tx,
+      auth,
+      expect.objectContaining({
+        type: "COUNT_ADJUST",
+        reference: "COUNT-count-1",
+        idempotencyKey: "count-post:count-1",
+        approvedBy: "approver-1",
+        lines: [expect.objectContaining({ itemId: "item-1", qty: "1" })],
+      }),
+    );
+    expect(mocks.markApprovedAndPosted).toHaveBeenCalledWith(
+      tx,
+      "company-1",
+      "count-1",
+      "approver-1",
+    );
+    expect(mocks.postMovement.mock.invocationCallOrder[0]!).toBeLessThan(
+      mocks.markApprovedAndPosted.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it("does not mark the count posted if the ledger rejects the adjustment", async () => {
+    mocks.postMovement.mockRejectedValue(new Error("ledger rejected movement"));
+    const service = createCountService({ appPrisma });
+
+    await expect(service.approveCount(auth, "count-1")).rejects.toThrow("ledger rejected movement");
+
+    expect(mocks.markApprovedAndPosted).not.toHaveBeenCalled();
+  });
+});

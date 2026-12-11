@@ -1,7 +1,6 @@
 # StockRoom Release 1.0: design document
 
-**Status: DRAFT for approval.** Approved by: _not yet_. When the mentor or client approves it,
-record who and when here and in `docs/decisions.md`.
+**Status: DRAFT for approval.** Approved by: _not yet_. Incorporates BRD reconciliation and client WhatsApp clarifications dated **27 November 2026** (recorded in [`docs/decisions.md`](decisions.md) as `D-009`–`D-012`). When the mentor or client approves the remaining open items, record who and when here and in `docs/decisions.md`.
 
 Team No 2 · Kovai Build Mart · Due 1 December 2026 · Drafted by Victor (owner of this task on
 LogicVeda). Each module owner in [team.md](team.md) reviews and signs off their part.
@@ -83,22 +82,24 @@ How layer 3 works with Prisma and a connection pool:
   `stockroom_ops`, with `BYPASSRLS`. It is never used for requests.
 
 A record from another company is answered with **404 not found**, never 403, so its existence is
-not revealed (Annexure A.2, acceptance 1). If RLS proves too slow or fragile with the driver
-adapter, we keep layers 1 and 2 and the two-company test on every endpoint (risk K3).
+not revealed (Annexure A.2, acceptance 1).
+
+> **Design note — confirmed requirement vs. proposed implementation:** Company isolation and 404 responses on cross-company access are **confirmed BRD requirements** (R3, Annexure A.2). The 3-layer technical mechanism (`withCompany`, composite keys, PostgreSQL RLS with `stockroom_app` / `stockroom_ops` / `auth_lookup`) is **proposed**. Two technical decisions remain **OPEN** (see section 11):
+> 1. **`Company.id` type (`UUID` vs `TEXT`)** — existing initial migration uses `TEXT` whereas this draft writes `uuid`.
+> 2. **RLS deployment strategy** — provisioning `stockroom_app` vs `stockroom_ops` on Render's single `DATABASE_URL` vs falling back to Layers 1 + 2 (risk K3).
 
 ### 3.2 Tables
 
-All tables have `id uuid` and `created_at`. "Inactive" means `active = false`; nothing is deleted
-(rule 10).
+> **Note:** `id uuid` below is **proposed** pending confirmation of **`Company.id`: `UUID` vs `TEXT` (OPEN)**. "Inactive" means `active = false`; nothing is deleted (rule 10).
 
 **Organisation** (owner: Diya)
 
 | Table | Main columns | Notes |
 |---|---|---|
-| `company` | name, active | Exists already |
-| `site` | company_id, code, name, kind (`YARD`, `SHOWROOM`, `TRANSIT`), has_weighbridge, active | Five real sites, plus one `TRANSIT` site per company for stock on a truck (R19) |
+| `company` | name, active | Exists already (`id` currently `TEXT` in initial migration; `UUID` vs `TEXT` **OPEN**) |
+| `site` | company_id, code, name, kind (`YARD`, `SHOWROOM`, `TRANSIT`), has_weighbridge, active | Five real sites, plus one `TRANSIT` site per company for stock on a truck (R19). `kind` (`YARD` vs `SHOWROOM`) is required to enforce Steel/Cement yard-only transfer rules (`D-010`) |
 | `location` | company_id, site_id, code (bay, rack, godown, or a transfer number), active | Every site has a default location `MAIN`. Counts are by location or item group (R23). Each dispatched transfer gets its own location in the `TRANSIT` site, so trucks never share stock |
-| `app_user` | company_id, name, login (unique across all companies), password_hash (argon2id), role, active | One login per person (R1). Switched off by `active = false` (R4) |
+| `app_user` | company_id, name, login (unique across all companies), password_hash (argon2id), role, active | One login per person (R1). Switched off by `active = false` (R4). Exact `UserRole` enum values are **OPEN** |
 | `user_site` | company_id, user_id, site_id | Sites where the user may act (R2). Everyone may view all sites |
 
 **Item master** (owner: Diya)
@@ -110,34 +111,33 @@ All tables have `id uuid` and `created_at`. "Inactive" means `active = false`; n
 | `unit` | code (`KG`, `PCS`, `M`, `BAG`, `BOX`, `BDL`, `SQFT`, `LTR`, …), name | Shared by all companies. File spellings (NOS, Nos., PCS) map to one code |
 | `item` | company_id, code, name, category_id, brand_id, size_grade, hsn (text), base_unit, length_mm, kg_per_m, min_offcut_mm, tracks_pieces, active | R5, R8. Unique `(company_id, code)`. `hsn` is text so leading zeros survive. `length_mm` is set for bars and pipes |
 | `item_source_key` | company_id, source_key, item_id | Unique `(company_id, source_key)`. Links each name-and-brand spelling in the item file to one item, so reloading finds the same items (section 6) |
-| `item_unit` | company_id, item_id, unit_code, base_per_unit `numeric(18,6)`, pieces_per_unit `integer` | R6. "Base units per this unit", e.g. cement `BAG` = 50 kg. For items that track pieces, units are defined in pieces instead (`BDL` = 10 pieces), because their weight comes from the stock itself (section 5). Per item, so brands can differ |
+| `item_unit` | company_id, item_id, unit_code, base_per_unit `numeric(18,6)`, pieces_per_unit `integer` | R6. "Base units per this unit", e.g. cement `BAG` = 50 kg. For items that track pieces, units are defined in pieces instead (`BDL` = 10 pieces), because their weight comes from the stock itself (section 5). Per item, so brands can differ. **For tiles (`D-011`), do NOT store a permanent item-level coverage-per-box conversion here**, because coverage per box varies by receipt/lot |
 
 Base units we will use: **kg** for steel (with pieces also tracked, R28), **metres** for pipes
-(with pieces), and the selling unit for everything else (bag, box, piece, litre). Tiles stay in
-**boxes** until the client answers OP 3 / Q32.
+(with pieces), **`BOX`** for tiles (confirmed 27 Nov 2026, `D-011`; coverage per box and shade/lot vary by receipt/lot), and the selling unit for everything else (bag, box, piece, litre).
 
 **Ledger** (owner: Nithiya)
 
 | Table | Main columns | Notes |
 |---|---|---|
-| `movement` | seq (`bigserial`), company_id, type, reference, idempotency_key, reason_code, note, user_id, approved_by, created_at, reverses_id | One business event. Never updated or deleted. Unique `(company_id, idempotency_key)` and unique `reverses_id` |
-| `movement_line` | company_id, movement_id, item_id, site_id, location_id, grade, length_mm, qty `numeric(18,3)`, pieces `integer`, unit_cost `numeric(14,4)` | Signed: positive in, negative out. `qty` is in the base unit. `unit_cost` is the cost per base unit carried with the stock |
-| `stock_balance` | company_id, item_id, site_id, location_id, grade, length_mm, tracks_pieces, qty, pieces, cost_value, version | One row per bucket (section 4.1). Kept in step with the ledger in the same transaction. `CHECK (qty >= 0 AND pieces >= 0)` (R11) and `CHECK (NOT tracks_pieces OR (pieces = 0) = (qty = 0))`, with `tracks_pieces` copied from the item when the bucket is created |
+| `movement` | seq (`bigserial`), company_id, type, reference, idempotency_key, reason_code, note, user_id, approved_by, created_at, reverses_id | One business event. Never updated or deleted. Unique `(company_id, idempotency_key)` and unique `reverses_id`. Exact `ReasonCode` enum values are **OPEN** |
+| `movement_line` | company_id, movement_id, item_id, site_id, location_id, grade, length_mm, qty `numeric(18,3)`, pieces `integer`, unit_cost `numeric(14,4)` | Signed: positive in, negative out. `qty` is in the base unit. `unit_cost` is the cost per base unit carried with the stock. Whether tiles require lot/shade tracking here is **OPEN** (`D-011`) |
+| `stock_balance` | company_id, item_id, site_id, location_id, grade, length_mm, tracks_pieces, qty, pieces, cost_value, version | One row per bucket (section 4.1). Kept in step with the ledger in the same transaction. `CHECK (qty >= 0 AND pieces >= 0)` (R11) and `CHECK (NOT tracks_pieces OR (pieces = 0) = (qty = 0))`, with `tracks_pieces` copied from the item when the bucket is created. `cost_value` precision and tiles lot/shade bucket tracking are **OPEN** |
 
 All bucket key columns are `NOT NULL` (grade defaults to `GOOD` and length to 0; `postMovement`
 fills in the site's `MAIN` location when none is given), so every bucket has exactly one row.
 
 Movement types: `OPENING`, `RECEIPT`, `ISSUE`, `TRANSFER_OUT`, `TRANSFER_IN`, `TRANSFER_SHORT`,
 `CUT`, `REGRADE`, `DISPOSE` (scrap leaving the yard), `COUNT_ADJUST`, `REVERSAL`. Reason codes are
-the fixed list in rule 9; `OTHER` requires a note.
+the fixed list in rule 9 (`OTHER` requires a note) — exact enum values **OPEN**.
 
 **Receiving** (owner: Nithiya)
 
-| Table | Main columns |
-|---|---|
-| `purchase_order` | company_id, number, supplier_id, site_id, status (`OPEN`, `CLOSED`), created_by |
-| `po_line` | company_id, po_id, item_id, ordered_qty, received_qty, unit_cost. `CHECK (received_qty <= ordered_qty)` |
-| `receipt` | company_id, po_id, movement_id, slip_no, gross_kg, tare_kg, net_kg, invoice_kg, weight_flag |
+| Table | Main columns | Notes |
+|---|---|---|
+| `purchase_order` | company_id, number, supplier_id, site_id, status (`OPEN`, `CLOSED`), created_by | |
+| `po_line` | company_id, po_id, item_id, ordered_qty, received_qty, unit_cost. `CHECK (received_qty <= ordered_qty)` | |
+| `receipt` | company_id, po_id, movement_id, slip_no, gross_kg, tare_kg, net_kg, invoice_kg, weight_flag | Tile receipts/lots must also record `shade` / lot number and `coverage_per_box` per receipt/lot (`D-011`) |
 
 **Transfers** (owner: Diya)
 
@@ -200,7 +200,9 @@ erDiagram
 Stock is held per **bucket**: `(company_id, item_id, site_id, location_id, grade, length_mm)`.
 Grade is `GOOD`, `SECONDS` or `SCRAP` (R35). Length is the bar or pipe length in mm (12,000 for a
 full TMT bar), or 0 for items without length. So an offcut of 12 mm bar, 3.4 m long, in Bay 4 at
-Ukkadam is its own bucket, and "offcuts at least 2 m long" is a simple query (R32).
+Ukkadam is its own bucket, and "offcuts at least 2 m long" is a simple query (R32). Whether tiles
+require lot/shade-aware buckets in `movement_line` and `stock_balance` (or store shade/lot and
+coverage-per-box only on receiving/lot records) is **OPEN** pending team confirmation (`D-011`).
 
 ### 4.2 Posting a movement
 
@@ -260,10 +262,10 @@ are serialised by the lock in step 3, their `seq` order is the order they were a
 
 | Flow | Lines posted | Rules checked in the same transaction |
 |---|---|---|
-| Receipt (R14–R17) | `+qty` GOOD at the receiving site with the PO line's cost; steel also `+pieces` from the yard's count | `UPDATE po_line SET received_qty = received_qty + $q WHERE id = $1 AND received_qty + $q <= ordered_qty` must update one row, else the receipt is refused (R16, acceptance 5). Net weight vs invoice > 0.5% sets `weight_flag` for Purchase (R29, rule 8) |
+| Receipt (R14–R17) | `+qty` GOOD at the receiving site with the PO line's cost; steel also `+pieces` from the yard's count | `UPDATE po_line SET received_qty = received_qty + $q WHERE id = $1 AND received_qty + $q <= ordered_qty` must update one row, else the receipt is refused (R16, acceptance 5). Net weight vs invoice > 0.5% sets `weight_flag` for Purchase (R29, rule 8). Tile receipts record `shade` / lot number and `coverage_per_box` per receipt/lot (`D-011`) |
 | Issue | `−qty` against a delivery slip number, from GOOD, or from SECONDS when sold as seconds | Showroom users can issue SECONDS only when the sale is marked as a seconds sale |
-| Dispatch (R18, R19) | `−qty` at the sender, `+qty` into the transfer's own `TRANSIT` location | — |
-| Receive transfer | `−received` from the transfer's `TRANSIT` location, `+received` at the destination | `UPDATE transfer SET status = … WHERE id = $1 AND status = 'IN_TRANSIT'` must update one row, so a second or parallel receive gets 409 (acceptance 6). `received ≤ dispatched` per line |
+| Dispatch (R18, R19) | `−qty` at the sender, `+qty` into the transfer's own `TRANSIT` location | Validation uses item classification and `site.kind` (`D-010`): showroom-to-showroom transfers are allowed for godown items; **Steel and Cement must move only from a `YARD` site** (never from a showroom). Showrooms do not hold steel, and steel transfers involving a location without a weighbridge (`has_weighbridge = false`) are exceptional — stop and obtain client confirmation before implementing any weight-recording method (`D-012`) |
+| Receive transfer | `−received` from the transfer's `TRANSIT` location, `+received` at the destination | `UPDATE transfer SET status = … WHERE id = $1 AND status = 'IN_TRANSIT'` must update one row, so a second or parallel receive gets 409 (acceptance 6). `received ≤ dispatched` per line. Do not assume standard, estimated, or dispatched weight for steel without a weighbridge (`D-012`) |
 | Shortfall (R20) | The short quantity stays in the transfer's `TRANSIT` location and the transfer is `SHORT_OPEN` until someone closes it with a reason; `TRANSFER_SHORT` then moves it out | Steel weight difference > 0.5% needs the yard supervisor's note before closing (rule 5). Within 0.5%, the weight difference is closed automatically with reason `OTHER` and the note "weight within tolerance (rule 5)" |
 | Cut (R31–R33) | `−1` bar from its bucket; cut pieces issued against a slip; `+1` offcut at its length and location | Weight split by length (section 5). Offcut shorter than the item minimum (rule 3: 1 m TMT, 0.5 m pipe) goes to `SCRAP` |
 | Regrade (R36) | `−qty` GOOD, `+qty` SECONDS or SCRAP, carrying the cost | Reason required. Above 20 boxes, 100 kg or Rs. 10,000 at cost the request waits as `PENDING` for an administrator, who is recorded as `approved_by` (rule 7) |
@@ -316,7 +318,11 @@ uses RATE from the file; rows with no rate load with cost 0 and are listed in th
    can never load at the same time, and a later run of the same file is always allowed.
 2. The worker reads each row and applies the **correction table** (approved by the client, Q42):
    unit spellings, group, brand and supplier spellings, conversion direction, and the yard steel
-   kg-or-bundle rule (OP 5, Q27).
+   kg-or-bundle rule (OP 5, Q27). Per the 27 Nov 2026 client clarification (`D-009`), Mr. Murugan's
+   row-by-row Excel markings authoritatively determine whether each yard steel quantity is `KG` or
+   `BDL`; Ukkadam (`QTY_UK`) and Kalapatti (`QTY_KP`) names are rough guidelines only and must **not**
+   be used to auto-infer units. **Opening-stock import is blocked until the marked Excel file is
+   received and every row's unit is verified.**
 3. Each row gets exactly one outcome in `import_row`: `LOADED` as is, `CORRECTED` with what was
    changed, or `SKIPPED` with the reason, plus what happened to each of its five site quantities.
    The row report always totals 6,512 (acceptance 7).
@@ -339,11 +345,12 @@ The report can be downloaded as CSV for Accounts to check against their stock-ta
 
 ## 7. Sign-in and permissions
 
-- `POST /api/v1/auth/login` returns a signed access token (JWT, 8 hours) with user, company and
-  role. The web app keeps it in memory and sessionStorage, and sends it as a Bearer header.
-- Every request reloads the user's `active` flag and sites (cached in Redis for 60 seconds), so a
-  switched-off user is locked out within a minute (R4).
-- Passwords are hashed with argon2id (BRD section 10). Login is rate-limited per IP and per login.
+- **Confirmed BRD rules:** one login per person (`R1`), actions restricted to the user's assigned sites (`R2`), deactivated users locked out (`R4`), passwords hashed with `argon2id` (BRD section 10), and `POST /api/v1/auth/login` as a fixed address (Annexure A.3).
+- **Proposed technical implementation:**
+  - `POST /api/v1/auth/login` returns a signed access token (JWT, 8 hours) with `AuthContext` (`userId`, `companyId`, `role`). The web app keeps it in memory and `sessionStorage`, and sends it as a Bearer header.
+  - Every request reloads the user's `active` flag and sites (`user_site`, cached in Redis for 60 seconds), so a switched-off user is locked out within a minute (R4).
+  - Login is rate-limited per IP and per login.
+  - Exact `UserRole` enum identifiers, the final permission matrix, and exact Annexure A.3 login/stock payload shapes remain **OPEN** (section 11).
 
 | Action | Admin | Yard Supervisor | Purchase | Showroom Mgr | Showroom Staff | Viewer |
 |---|---|---|---|---|---|---|
@@ -351,7 +358,7 @@ The report can be downloaded as CSV for Accounts to check against their stock-ta
 | Users, sites, settings | ✓ | | | | | |
 | Items, units, POs | ✓ | | ✓ | | | |
 | Receive against a PO | ✓ | ✓ | | ✓ | | |
-| Dispatch, cut | ✓ | ✓ | | Dispatch only, if OP 2 allows store-to-store | | |
+| Dispatch, cut | ✓ | ✓ | | Dispatch godown items only (Steel and Cement must move only from a `YARD` site, `D-010`) | | |
 | Dispose of scrap | ✓ | ✓ | | | | |
 | Request stock from a yard (R21) | ✓ | | | ✓ | | |
 | Receive transfer | ✓ | ✓ | | ✓ | | |
@@ -400,15 +407,29 @@ BRD section 10 asks us to turn expectations into numbers. To be agreed with the 
 | K6 | Three people building one ledger | Inconsistent rules | Every module posts through `postMovement` only; the ledger owner reviews any change to it |
 | K7 | Render free tier sleeps and has limited database size | Slow first request in the demo | Paid tier for the demo week, or a warm-up ping before the review |
 
-## 11. Open points this design depends on
+## 11. Open points & unresolved decisions
 
-| Point | Our default until answered | Answer needed by |
-|---|---|---|
-| OP 1 / Q6: actual or standard steel weight | Average actual weight of the bucket | 2 Dec |
-| OP 2: store-to-store transfers | Supported by the design; switched off by a setting | 2 Dec |
-| OP 3 / Q32: tiles by box or sq ft | Boxes; sq ft for display only | 4 Dec |
-| OP 4: steel weight at a site without a weighbridge | Weight in = dispatched weight; difference rule skipped | 4 Dec |
-| OP 5 / Q27: yard steel kg or bundles | Not loaded as stock until confirmed | Before loading (7 Dec) |
-| OP 6: Tamil labels | English with all labels in one file, so Tamil can be added later | Not fixed |
-| Q3: net weight within tolerance but above the PO quantity | Refused, as R16 says, until the client decides otherwise | 2 Dec |
-| Q14: which cost values seconds and scrap | Average cost of the bucket (section 4.5) | 2 Dec |
+### 11.1 Client open points (`OP 1`–`OP 6` & BRD questions)
+
+| Point | Status | Confirmed rule or current open question | Owner / confirmation needed |
+|---|---|---|---|
+| OP 1 / Q6: actual or standard steel weight | **OPEN** | Draft default: average actual weight of the locked bucket (`Q2` bar-count confirmation when issuing by kg). Not yet confirmed by client. | Client, Mentor, Victor, Nithiya, Diya |
+| OP 2: showroom-to-showroom transfers (`D-010`) | **CONFIRMED** (27 Nov 2026) | Showroom-to-showroom transfers are allowed for godown items. **Steel and Cement must move only from a `YARD` site** (must go through a stock yard). Validation uses item classification and `site.kind`, not a single company-wide toggle. | Confirmed by client; Diya (Transfers) & Nithiya (Org/Ledger) to enforce |
+| OP 3 / Q32: tiles unit & lot coverage (`D-011`) | **BASE UNIT CONFIRMED** (27 Nov 2026) | Base unit is **`BOX`**. Coverage per box varies by receipt/lot, and shade/lot number must be recorded per receipt/lot; do **not** store a permanent item-level coverage conversion. | Base unit confirmed; lot/shade ledger bucket question **OPEN** below |
+| OP 4: steel transfer without a weighbridge (`D-012`) | **EXCEPTIONAL — CLIENT CONSULTATION REQUIRED** (27 Nov 2026) | Showrooms do not hold steel, and steel moves only from a yard, so transfers involving a location without a weighbridge should not normally occur. Do **not** assume standard weight, estimated weight, or dispatched weight; stop and obtain client confirmation before implementing any fallback. | Client (only if exceptional case arises), Mentor, Diya, Nithiya |
+| OP 5 / Q27: yard steel kg or bundles (`D-009`) | **RULE CONFIRMED / IMPORT BLOCKED** (27 Nov 2026) | Mr. Murugan's row-by-row Excel markings authoritatively determine `KG` vs `BDL` (do not infer from Ukkadam/Kalapatti names). Opening-stock import is blocked until the marked Excel file is received and every row is verified. | Mr. Murugan / Client, Victor (Loader), Nithiya |
+| OP 6: Tamil labels | **OPEN** | Draft default: English UI with labels centralized in one file so Tamil can be added later. | Client, Mentor, Victor |
+| Q3: net weight within tolerance but above the PO quantity | **OPEN** | Draft default: refused, as R16 says, until the client decides otherwise. | Client, Nithiya (Receiving) |
+| Q14: which cost values seconds and scrap | **OPEN** | Draft default: average cost of the bucket (section 4.5). | Client, Nithiya (Ledger), Mentor |
+
+### 11.2 Open technical & schema decisions (do not invent values)
+
+| Decision | Status | Details & options | Owner / confirmation needed |
+|---|---|---|---|
+| `Company.id` type (`UUID` vs `TEXT`) | **OPEN** | Initial migration (`20261128062642_init`) created `"Company"."id"` as `TEXT`, while section 3 specifies `uuid`. Must decide whether to migrate `"Company"."id"` to `uuid` or use `TEXT` consistently. | Nithiya, Victor, Diya, Mentor |
+| Exact `UserRole` enum & permission matrix | **OPEN** | Section 7 lists 6 roles (`Admin`, `Yard Supervisor`, `Purchase`, `Showroom Mgr`, `Showroom Staff`, `Viewer`). Exact Prisma enum identifiers and per-`MovementType` ledger permissions need confirmation. | Nithiya, Diya, Victor, Mentor |
+| Exact `ReasonCode` enum values (BRD rule 9) | **OPEN** | Section 3.2 references the fixed list in BRD rule 9 (`OTHER` requires a note). Exact list must be extracted from the approved BRD (`docs/private/`). | Nithiya (Client Lead), Diya, Victor, Mentor |
+| `StockBalance.cost_value` precision | **OPEN** | Section 3.2 specifies `numeric(18,3)` for `qty` and `numeric(14,4)` for `unit_cost`, but `cost_value` precision/scale (e.g. `numeric(18,4)`) is not yet frozen. | Nithiya, Mentor |
+| RLS deployment strategy | **OPEN** | Whether `stockroom_app` + `stockroom_ops` + `auth_lookup(login)` can run across Docker, CI, and Render's single `DATABASE_URL`, or whether we fall back to Layers 1 + 2 (risk K3). | Nithiya, Victor, Diya, Mentor |
+| Tiles lot/shade tracking in `movement_line` & `stock_balance` (`D-011`) | **OPEN** | Confirm whether Module 3 buckets remain `(company_id, item_id, site_id, location_id, grade, length_mm)` with shade/lot & coverage on Receiving only, or require lot-aware stock buckets. | Nithiya, Victor, Diya, Mentor, Client |
+| Exact API request/response contracts (BRD Annexure A.3) | **OPEN** | Endpoint paths are fixed (`README.md`), but exact JSON request/response field shapes where not specified here (e.g. `POST /api/v1/auth/login`, `GET /api/v1/stock?productId=`, `POST /api/v1/movements`) must be confirmed against BRD Annexure A.3. | Nithiya, Victor, Diya, Mentor |
