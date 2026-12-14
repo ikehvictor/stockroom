@@ -1,6 +1,6 @@
 import type { Request, RequestHandler, Response } from "express";
 import type { PrismaClient } from "../../generated/prisma/client.js";
-import type { AuthContext } from "../ledger/types.js";
+import type { AuthContext, OnStockChanged } from "../ledger/types.js";
 import {
   closeTransfer as closeTransferService,
   createStockRequest as createStockRequestService,
@@ -35,6 +35,15 @@ function getAuth(res: Response): AuthContext {
   return auth;
 }
 
+function getIdempotencyKey(req: Request): string | undefined {
+  const key = req.header("Idempotency-Key")?.trim();
+  if (!key) return undefined;
+  if (key.length > 200) {
+    throw new TransferError(400, "invalid_idempotency_key", "Idempotency-Key cannot exceed 200 characters");
+  }
+  return key;
+}
+
 function handleError(error: unknown, res: Response): void {
   if (error instanceof TransferError) {
     res.status(error.status).json({ error: { code: error.code, message: error.message } });
@@ -58,14 +67,25 @@ function handle(fn: (req: Request, res: Response) => Promise<void>): RequestHand
   };
 }
 
-export function createTransferController(prisma: PrismaClient) {
+export function createTransferController(prisma: PrismaClient, onStockChanged?: OnStockChanged) {
   const actor = (res: Response) => {
     const auth = getAuth(res);
-    return { id: auth.userId, companyId: auth.companyId, role: auth.role };
+    return {
+      id: auth.userId,
+      companyId: auth.companyId,
+      role: auth.role,
+      allowedSiteIds: auth.allowedSiteIds,
+    };
   };
 
   const dispatchTransfer = handle(async (req, res) => {
-    res.status(201).json(await dispatchTransferService(prisma, actor(res), parseDispatchBody(req.body)));
+    res.status(201).json(await dispatchTransferService(
+      prisma,
+      actor(res),
+      parseDispatchBody(req.body),
+      onStockChanged,
+      getIdempotencyKey(req),
+    ));
   });
   const receiveTransfer = handle(async (req, res) => {
     res.json(await receiveTransferService(
@@ -73,6 +93,7 @@ export function createTransferController(prisma: PrismaClient) {
       actor(res),
       parseTransferId(req.params.id),
       parseReceiveBody(req.body),
+      onStockChanged,
     ));
   });
   const closeTransfer = handle(async (req, res) => {
@@ -81,6 +102,7 @@ export function createTransferController(prisma: PrismaClient) {
       actor(res),
       parseTransferId(req.params.id),
       parseCloseBody(req.body),
+      onStockChanged,
     ));
   });
   const getTransfer = handle(async (req, res) => {

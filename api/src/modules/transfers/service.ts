@@ -1,16 +1,24 @@
+import { createHash } from "node:crypto";
 import {
   MovementType,
   Prisma,
   SiteKind,
+  StockGrade,
   TransferStatus,
   UserRole,
   type PrismaClient,
-  type StockGrade,
   type TransferLine,
 } from "../../generated/prisma/client.js";
 import { withCompany } from "../../lib/with-company.js";
 import { postMovement } from "../ledger/service.js";
-import { InsufficientStockError, REASON_CODES, type AuthContext, type PostMovementInput } from "../ledger/types.js";
+import {
+  InsufficientStockError,
+  REASON_CODES,
+  type AuthContext,
+  type OnStockChanged,
+  type PostMovementInput,
+  type StockChangedEvent,
+} from "../ledger/types.js";
 
 import * as repo from "./repository.js";
 import type { Db, StockRequestStatus, TransferWithLines } from "./repository.js";
@@ -38,6 +46,7 @@ export interface Actor {
   id: string;
   companyId: string;
   role: UserRole;
+  allowedSiteIds?: readonly string[];
 }
 
 export interface DispatchLineInput {
@@ -190,7 +199,9 @@ function parseDecimal(value: string | number, what: string): Prisma.Decimal {
   return decimal;
 }
 
-type ItemWithUnits = Prisma.ItemGetPayload<{ include: { units: true } }>;
+type ItemWithUnits = Prisma.ItemGetPayload<{
+  include: { units: true; category: { select: { name: true } } };
+}>;
 
 /**
  * Converts what the user typed into the item's base unit. A result that would need
@@ -257,7 +268,7 @@ async function loadItems(db: Db, companyId: string, itemIds: string[]): Promise<
   const unique = [...new Set(itemIds)];
   const items = await db.item.findMany({
     where: { companyId, id: { in: unique } },
-    include: { units: true },
+    include: { units: true, category: { select: { name: true } } },
   });
   if (items.length !== unique.length) {
     const found = new Set(items.map((i) => i.id));
@@ -265,6 +276,12 @@ async function loadItems(db: Db, companyId: string, itemIds: string[]): Promise<
     throw new TransferError(404, "item_not_found", `Item ${missing} not found`);
   }
   return new Map(items.map((i) => [i.id, i]));
+}
+
+function requiresYard(item: ItemWithUnits): boolean {
+  const category = item.category.name.trim().toUpperCase();
+  const name = item.name.toUpperCase();
+  return category === "STEEL" || category === "CEMENT" || /\bTMT\b|\bCEMENT\b/.test(name);
 }
 
 async function resolveLocation(
@@ -286,16 +303,39 @@ async function resolveLocation(
   return location.id;
 }
 
+function stableSerialize(value: unknown): string {
+  if (value === undefined) return "undefined";
+  if (Array.isArray(value)) return `[${value.map(stableSerialize).join(",")}]`;
+  if (typeof value === "object" && value !== null) {
+    const record = value as Record<string, unknown>;
+    const entries = Object.keys(record)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stableSerialize(record[key])}`);
+    return `{${entries.join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+function dispatchPayloadHash(input: DispatchTransferInput): string {
+  return createHash("sha256").update(stableSerialize(input)).digest("hex");
+}
+
+function isUniqueConstraintError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "P2002";
+}
+
 /** Posts a movement, and turns the ledger's "not enough stock" into the API's 409 (R11). */
 type LedgerLine = PostMovementInput["lines"][number];
 
-async function post(db: Db, actor: Actor, input: PostMovementInput): Promise<void> {
+async function post(db: Db, actor: Actor, input: PostMovementInput): Promise<StockChangedEvent[]> {
   try {
-    await postMovement(db, {
+    const result = await postMovement(db, {
       companyId: actor.companyId,
       userId: actor.id,
       role: actor.role,
+      allowedSiteIds: actor.allowedSiteIds,
     } satisfies AuthContext, input);
+    return result.changedEvents;
   } catch (error) {
     if (error instanceof InsufficientStockError) {
       throw new TransferError(
@@ -306,6 +346,23 @@ async function post(db: Db, actor: Actor, input: PostMovementInput): Promise<voi
     }
     throw error;
   }
+}
+
+async function withStockChanges<T>(
+  db: PrismaClient,
+  actor: Actor,
+  onStockChanged: OnStockChanged | undefined,
+  operation: (tx: Db) => Promise<{ value: T; changedEvents: StockChangedEvent[] }>,
+): Promise<T> {
+  const result = await withCompany(db, actor.companyId, operation);
+  if (result.changedEvents.length > 0 && onStockChanged) {
+    await Promise.resolve()
+      .then(() => onStockChanged(result.changedEvents))
+      .catch((error: unknown) => {
+        console.error("[transfers] failed to publish stock.changed", error);
+      });
+  }
+  return result.value;
 }
 
 const notFound = () => new TransferError(404, "transfer_not_found", "Transfer not found");
@@ -320,7 +377,10 @@ export type TransferLineView = TransferLine & {
   /** Pieces of this line still on the truck, null when the item does not track pieces. */
   inTransitPieces: number | null;
 };
-export type TransferView = Omit<TransferWithLines, "lines"> & { lines: TransferLineView[] };
+export type TransferView = Omit<
+  TransferWithLines,
+  "lines" | "dispatchIdempotencyKey" | "dispatchPayloadHash"
+> & { lines: TransferLineView[] };
 
 /** Still on the truck: all of it while IN_TRANSIT, only the shortfall while SHORT_OPEN, nothing once CLOSED. */
 function onTruck(status: TransferStatus, line: TransferLine): { qty: Prisma.Decimal; pieces: number | null } {
@@ -337,9 +397,17 @@ function onTruck(status: TransferStatus, line: TransferLine): { qty: Prisma.Deci
 }
 
 export function toTransferView(transfer: TransferWithLines): TransferView {
+  const {
+    dispatchIdempotencyKey: _dispatchIdempotencyKey,
+    dispatchPayloadHash: _dispatchPayloadHash,
+    lines,
+    ...publicTransfer
+  } = transfer;
+  void _dispatchIdempotencyKey;
+  void _dispatchPayloadHash;
   return {
-    ...transfer,
-    lines: transfer.lines.map((line) => {
+    ...publicTransfer,
+    lines: lines.map((line) => {
       const truck = onTruck(transfer.status, line);
       return { ...line, inTransitQty: truck.qty, inTransitPieces: truck.pieces };
     }),
@@ -359,10 +427,33 @@ interface PreparedLine {
   fromLocationId: string;
 }
 
-export async function dispatchTransfer(db: PrismaClient, actor: Actor, input: DispatchTransferInput): Promise<TransferView> {
+export async function dispatchTransfer(
+  db: PrismaClient,
+  actor: Actor,
+  input: DispatchTransferInput,
+  onStockChanged?: OnStockChanged,
+  idempotencyKey?: string,
+): Promise<TransferView> {
   assertRole(actor, DISPATCH_ROLES);
 
-  return withCompany(db, actor.companyId, async (tx) => {
+  const payloadHash = idempotencyKey ? dispatchPayloadHash(input) : undefined;
+  try {
+    return await withStockChanges(db, actor, onStockChanged, async (tx) => {
+    if (idempotencyKey) {
+      const previous = await repo.findTransferByDispatchKey(tx, actor.companyId, idempotencyKey);
+      if (previous) {
+        await assertAtSite(tx, actor, [previous.fromSiteId]);
+        if (previous.dispatchPayloadHash !== payloadHash) {
+          throw new TransferError(
+            409,
+            "idempotency_key_reused",
+            "This Idempotency-Key was already used for a different dispatch",
+          );
+        }
+        return { value: toTransferView(previous), changedEvents: [] };
+      }
+    }
+
     const from = await loadSite(tx, actor.companyId, input.fromSiteId);
     const to = await loadSite(tx, actor.companyId, input.toSiteId);
     await assertAtSite(tx, actor, [from.id]);
@@ -370,16 +461,19 @@ export async function dispatchTransfer(db: PrismaClient, actor: Actor, input: Di
     if (from.kind === SiteKind.TRANSIT || to.kind === SiteKind.TRANSIT) {
       throw new TransferError(422, "invalid_site_kind", "A transfer cannot start or end at the transit site");
     }
-    // Open point 2: showroom to showroom is not allowed until the client says so.
-    if (from.kind === SiteKind.SHOWROOM && to.kind === SiteKind.SHOWROOM) {
-      throw new TransferError(422, "showroom_to_showroom_not_allowed", "Transfers between showrooms go through a yard");
-    }
     const transitSite = await repo.findTransitSite(tx, actor.companyId);
     if (!transitSite) {
       throw new TransferError(409, "transit_site_missing", "This company has no active TRANSIT site");
     }
 
     const items = await loadItems(tx, actor.companyId, input.lines.map((l) => l.itemId));
+    if (from.kind !== SiteKind.YARD && [...items.values()].some(requiresYard)) {
+      throw new TransferError(
+        422,
+        "yard_required",
+        "Steel and cement must be dispatched from a yard",
+      );
+    }
     const locationCache = new Map<string, string>();
     const prepared: PreparedLine[] = [];
 
@@ -435,6 +529,8 @@ export async function dispatchTransfer(db: PrismaClient, actor: Actor, input: Di
       driver: input.driver,
       slipNo: input.slipNo,
       weightOutKg: input.weightOutKg === undefined ? undefined : parseDecimal(input.weightOutKg, "weightOutKg"),
+      dispatchIdempotencyKey: idempotencyKey,
+      dispatchPayloadHash: payloadHash,
       lines: prepared.map((p) => ({
         itemId: p.itemId,
         grade: p.grade,
@@ -465,25 +561,48 @@ export async function dispatchTransfer(db: PrismaClient, actor: Actor, input: Di
         pieces: p.pieces,
       },
     ]);
-    await post(tx, actor, {
+    const changedEvents = await post(tx, actor, {
       type: MovementType.TRANSFER_OUT,
       reference: number,
       idempotencyKey: `transfer:${id}:dispatch`,
       lines: ledgerLines,
     });
 
-    return toTransferView(created);
-  });
+    return { value: toTransferView(created), changedEvents };
+    });
+  } catch (error) {
+    if (!idempotencyKey || !isUniqueConstraintError(error)) throw error;
+    const previous = await withCompany(db, actor.companyId, async (tx) => {
+      const transfer = await repo.findTransferByDispatchKey(tx, actor.companyId, idempotencyKey);
+      if (transfer) await assertAtSite(tx, actor, [transfer.fromSiteId]);
+      return transfer;
+    });
+    if (!previous) throw error;
+    if (previous.dispatchPayloadHash !== payloadHash) {
+      throw new TransferError(
+        409,
+        "idempotency_key_reused",
+        "This Idempotency-Key was already used for a different dispatch",
+      );
+    }
+    return toTransferView(previous);
+  }
 }
 
 /* -------------------------------------------------------------------------- */
 /* Receive (R18, R20, R30, rule 5)                                            */
 /* -------------------------------------------------------------------------- */
 
-export async function receiveTransfer(db: PrismaClient, actor: Actor, transferId: number, input: ReceiveTransferInput): Promise<TransferView> {
+export async function receiveTransfer(
+  db: PrismaClient,
+  actor: Actor,
+  transferId: number,
+  input: ReceiveTransferInput,
+  onStockChanged?: OnStockChanged,
+): Promise<TransferView> {
   assertRole(actor, RECEIVE_ROLES);
 
-  return withCompany(db, actor.companyId, async (tx: Db) => {
+  return withStockChanges(db, actor, onStockChanged, async (tx: Db) => {
     // A transfer that was never dispatched does not exist, so it is simply not found.
     const transfer = await repo.findTransferById(tx, actor.companyId, transferId);
     if (!transfer) throw notFound();
@@ -621,17 +740,17 @@ export async function receiveTransfer(db: PrismaClient, actor: Actor, transferId
           pieces: r.receivedPieces,
         },
       ]);
-    if (ledgerLines.length > 0) {
-      await post(tx, actor, {
+    const changedEvents = ledgerLines.length > 0
+      ? await post(tx, actor, {
         type: MovementType.TRANSFER_IN,
         reference: transfer.number,
         idempotencyKey: `transfer:${transfer.id}:receive`,
         lines: ledgerLines,
-      });
-    }
+      })
+      : [];
 
     const updated = await repo.findTransferById(tx, actor.companyId, transfer.id);
-    return toTransferView(updated!);
+    return { value: toTransferView(updated!), changedEvents };
   });
 }
 
@@ -639,10 +758,16 @@ export async function receiveTransfer(db: PrismaClient, actor: Actor, transferId
 /* Close a short transfer (R20, rule 5)                                       */
 /* -------------------------------------------------------------------------- */
 
-export async function closeTransfer(db: PrismaClient, actor: Actor, transferId: number, input: CloseTransferInput): Promise<TransferView> {
+export async function closeTransfer(
+  db: PrismaClient,
+  actor: Actor,
+  transferId: number,
+  input: CloseTransferInput,
+  onStockChanged?: OnStockChanged,
+): Promise<TransferView> {
   assertRole(actor, CLOSE_ROLES);
 
-  return withCompany(db, actor.companyId, async (tx) => {
+  return withStockChanges(db, actor, onStockChanged, async (tx) => {
     const transfer = await repo.findTransferById(tx, actor.companyId, transferId);
     if (!transfer) throw notFound();
     await assertAtSite(tx, actor, [transfer.fromSiteId, transfer.toSiteId]);
@@ -672,12 +797,13 @@ export async function closeTransfer(db: PrismaClient, actor: Actor, transferId: 
       throw new TransferError(409, "illegal_status_change", "This transfer was already closed");
     }
 
+    let changedEvents: StockChangedEvent[] = [];
     if (missing.length > 0) {
       const transitSite = await repo.findTransitSite(tx, actor.companyId);
       if (!transitSite) {
         throw new TransferError(409, "transit_site_missing", "This company has no active TRANSIT site");
       }
-      await post(tx, actor, {
+      changedEvents = await post(tx, actor, {
         type: MovementType.TRANSFER_SHORT,
         reference: transfer.number,
         idempotencyKey: `transfer:${transfer.id}:close`,
@@ -696,7 +822,7 @@ export async function closeTransfer(db: PrismaClient, actor: Actor, transferId: 
     }
 
     const updated = await repo.findTransferById(tx, actor.companyId, transfer.id);
-    return toTransferView(updated!);
+    return { value: toTransferView(updated!), changedEvents };
   });
 }
 
@@ -713,7 +839,19 @@ export async function getTransfer(db: PrismaClient, actor: Actor, transferId: nu
 }
 
 export function listTransfers(db: PrismaClient, actor: Actor, input: ListTransfersInput) {
-  return withCompany(db, actor.companyId, (tx) => repo.listTransfers(tx, actor.companyId, input));
+  return withCompany(db, actor.companyId, async (tx) => {
+    const transfers = await repo.listTransfers(tx, actor.companyId, input);
+    return transfers.map((transfer) => {
+      const {
+        dispatchIdempotencyKey: _dispatchIdempotencyKey,
+        dispatchPayloadHash: _dispatchPayloadHash,
+        ...publicTransfer
+      } = transfer;
+      void _dispatchIdempotencyKey;
+      void _dispatchPayloadHash;
+      return publicTransfer;
+    });
+  });
 }
 
 /** Transfers still SHORT_OPEN, with only the lines that have a shortfall (R20). */
@@ -767,41 +905,50 @@ export async function getTransferNote(db: PrismaClient, actor: Actor, transferId
 /** What is on trucks for one item right now, and which transfers carry it. */
 export async function getInTransitStock(db: PrismaClient, actor: Actor, query: InTransitQuery) {
   return withCompany(db, actor.companyId, async (tx) => {
-  const item = await tx.item.findFirst({ where: { id: query.productId, companyId: actor.companyId } });
-  if (!item) throw new TransferError(404, "item_not_found", "Item not found");
+    const item = await tx.item.findFirst({ where: { id: query.productId, companyId: actor.companyId } });
+    if (!item) throw new TransferError(404, "item_not_found", "Item not found");
 
-  const [totals, transfers] = await Promise.all([
-    repo.sumInTransitByItem(tx, actor.companyId, item.id),
-    repo.listInTransitForItem(tx, actor.companyId, item.id),
-  ]);
+    const [allTotals, allTransfers] = await Promise.all([
+      repo.sumInTransitByItem(tx, actor.companyId, item.id),
+      repo.listInTransitForItem(tx, actor.companyId, item.id),
+    ]);
+    const hideNonGood = actor.role === UserRole.SHOWROOM_MANAGER || actor.role === UserRole.SHOWROOM_STAFF;
+    const totals = hideNonGood
+      ? allTotals.filter((row) => row.grade === StockGrade.GOOD)
+      : allTotals;
+    const transfers = allTransfers
+      .map((transfer: TransferWithLines) => ({
+        id: transfer.id,
+        number: transfer.number,
+        status: transfer.status,
+        fromSiteId: transfer.fromSiteId,
+        toSiteId: transfer.toSiteId,
+        dispatchedAt: transfer.dispatchedAt,
+        lines: transfer.lines
+          .filter((line: TransferLine) => !hideNonGood || line.grade === StockGrade.GOOD)
+          .map((line: TransferLine) => {
+            const truck = onTruck(transfer.status, line);
+            return {
+              lineId: line.id,
+              grade: line.grade,
+              lengthMm: line.lengthMm ?? 0,
+              inTransitQty: truck.qty,
+              inTransitPieces: truck.pieces,
+            };
+          }),
+      }))
+      .filter((transfer) => !hideNonGood || transfer.lines.length > 0);
 
-  return {
-    productId: item.id,
-    unit: item.baseUnit,
-    totalQty: totals.reduce(
-      (sum: Prisma.Decimal, row: { qty: Prisma.Decimal }) => sum.plus(row.qty),
-      ZERO,
-    ),
-    totals,
-    transfers: transfers.map((t: TransferWithLines) => ({
-      id: t.id,
-      number: t.number,
-      status: t.status,
-      fromSiteId: t.fromSiteId,
-      toSiteId: t.toSiteId,
-      dispatchedAt: t.dispatchedAt,
-      lines: t.lines.map((line: TransferLine) => {
-        const truck = onTruck(t.status, line);
-        return {
-          lineId: line.id,
-          grade: line.grade,
-          lengthMm: line.lengthMm ?? 0,
-          inTransitQty: truck.qty,
-          inTransitPieces: truck.pieces,
-        };
-        }),
-      })),
-  };
+    return {
+      productId: item.id,
+      unit: item.baseUnit,
+      totalQty: totals.reduce(
+        (sum: Prisma.Decimal, row: { qty: Prisma.Decimal }) => sum.plus(row.qty),
+        ZERO,
+      ),
+      totals,
+      transfers,
+    };
   });
 }
 

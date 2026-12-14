@@ -337,6 +337,8 @@ model Transfer {
   weightOutKg       Decimal?       @map("weight_out_kg") @db.Decimal(14, 3)
   weightInKg        Decimal?       @map("weight_in_kg") @db.Decimal(14, 3)
   supervisorNote    String?        @map("supervisor_note")
+  dispatchIdempotencyKey String?        @map("dispatch_idempotency_key") @db.VarChar(200)
+  dispatchPayloadHash    String?        @map("dispatch_payload_hash") @db.Char(64)
   dispatchedAt      DateTime       @default(now()) @map("dispatched_at")
 
   company         Company        @relation(fields: [companyId], references: [id], onDelete: Restrict)
@@ -348,6 +350,7 @@ model Transfer {
 
   @@unique([id, companyId])
   @@unique([companyId, number])
+  @@unique([companyId, dispatchIdempotencyKey])
   @@index([companyId, status])
   @@map("transfer")
 }

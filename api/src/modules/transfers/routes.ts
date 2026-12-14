@@ -18,8 +18,8 @@ export interface TransferRouterDeps {
  *   app.use("/api/v1", createTransferRouter({ prisma, authenticate }));
  *
  * `authenticate` is the auth middleware that counts/routers.ts already uses.
- * It is applied route by route, never with router.use, so it cannot block
- * /api/v1/auth/login or any other router mounted at the same path.
+ * The auth middleware is mounted only on the transfer and stock-request path
+ * prefixes, so it cannot block /api/v1/auth/login or other API routers.
  *
  * POST /api/v1/transfers and POST /api/v1/transfers/{id}/receive are the two
  * addresses fixed by Annexure A.3; their behaviour must not change.
@@ -27,7 +27,9 @@ export interface TransferRouterDeps {
  */
 export function createTransferRouter(deps: TransferRouterDeps): Router {
   const router = Router();
-  const controller = deps.prisma ? createTransferController(deps.prisma) : null;
+  const controller = deps.prisma
+    ? createTransferController(deps.prisma, deps.onStockChanged)
+    : null;
 
   const requireAuth: RequestHandler = (req, res, next) => {
     if (!deps.authenticate) {

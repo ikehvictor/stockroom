@@ -106,6 +106,8 @@ export interface CreateTransferData {
   driver?: string;
   slipNo?: string;
   weightOutKg?: DecimalInput;
+  dispatchIdempotencyKey?: string;
+  dispatchPayloadHash?: string;
   lines: CreateTransferLineData[];
 }
 
@@ -124,6 +126,8 @@ export function createTransfer(db: Db, data: CreateTransferData): Promise<Transf
       driver: data.driver,
       slipNo: data.slipNo,
       weightOutKg: data.weightOutKg,
+      dispatchIdempotencyKey: data.dispatchIdempotencyKey,
+      dispatchPayloadHash: data.dispatchPayloadHash,
       lines: {
         create: data.lines.map((line) => ({
           itemId: line.itemId,
@@ -135,6 +139,18 @@ export function createTransfer(db: Db, data: CreateTransferData): Promise<Transf
       },
     },
     include: { lines: orderLinesById },
+  });
+}
+
+/** Finds a transfer created by a retried dispatch request in this company. */
+export function findTransferByDispatchKey(
+  db: Db,
+  companyId: string,
+  dispatchIdempotencyKey: string,
+): Promise<TransferWithLines | null> {
+  return db.transfer.findFirst({
+    where: { companyId, dispatchIdempotencyKey },
+    include: { lines: { orderBy: { id: "asc" } } },
   });
 }
 
