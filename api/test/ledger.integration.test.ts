@@ -960,6 +960,98 @@ describe("Module 3 – Stage 6 Authenticated Ledger & RLS Integration (PostgreSQ
     expect(reconciliationA.mismatches).toEqual([]);
   }, 30_000);
 
+  it("R35: excludes showroom SECONDS and SCRAP stock from available stock", async () => {
+    const app = makeTestApp();
+    const unit = await adminPrisma.unit.findFirstOrThrow();
+    const cat = await adminPrisma.category.findFirstOrThrow({ where: { companyId: tenantA.companyId } });
+    const brand = await adminPrisma.brand.findFirstOrThrow({ where: { companyId: tenantA.companyId } });
+    const showroomR35Item = await adminPrisma.item.create({
+      data: {
+        companyId: tenantA.companyId,
+        code: `SHOWROOM-R35-${randomUUID().slice(0, 6)}`,
+        name: "Showroom Grade Check Tile",
+        categoryId: cat.id,
+        brandId: brand.id,
+        baseUnit: unit.code,
+      },
+    });
+
+    const seedRes = await request(app)
+      .post("/api/v1/movements")
+      .set("Authorization", `Bearer ${tokens.a1}`)
+      .send({
+        type: MovementType.OPENING,
+        reference: "R35-SHOWROOM",
+        lines: [
+          {
+            itemId: showroomR35Item.id,
+            siteId: tenantA.showroomSiteId,
+            grade: StockGrade.GOOD,
+            qty: "25.5",
+          },
+          {
+            itemId: showroomR35Item.id,
+            siteId: tenantA.showroomSiteId,
+            grade: StockGrade.SECONDS,
+            qty: "7.25",
+          },
+          {
+            itemId: showroomR35Item.id,
+            siteId: tenantA.showroomSiteId,
+            grade: StockGrade.SCRAP,
+            qty: "3.75",
+          },
+        ],
+      });
+    expect(seedRes.status).toBe(201);
+
+    for (const token of [tokens.aShowroom, tokens.a1]) {
+      const res = await request(app)
+        .get(`/api/v1/stock?productId=${showroomR35Item.id}&siteId=${tenantA.showroomSiteId}`)
+        .set("Authorization", `Bearer ${token}`);
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({
+        companyId: tenantA.companyId,
+        productId: showroomR35Item.id,
+        available: "25.5",
+        seconds: "7.25",
+        scrap: "3.75",
+        inTransit: "0",
+        bySite: [
+          {
+            siteId: tenantA.showroomSiteId,
+            siteKind: "SHOWROOM",
+            available: "25.5",
+            good: "25.5",
+            seconds: "7.25",
+            scrap: "3.75",
+          },
+        ],
+      });
+      expect(res.body.buckets).toHaveLength(3);
+    }
+
+    const secondsOnly = await request(app)
+      .get(`/api/v1/stock?productId=${showroomR35Item.id}&siteId=${tenantA.showroomSiteId}&grade=${StockGrade.SECONDS}`)
+      .set("Authorization", `Bearer ${tokens.aShowroom}`);
+    expect(secondsOnly.status).toBe(200);
+    expect(secondsOnly.body).toMatchObject({
+      available: "0",
+      seconds: "7.25",
+      scrap: "0",
+    });
+
+    const scrapOnly = await request(app)
+      .get(`/api/v1/stock?productId=${showroomR35Item.id}&siteId=${tenantA.showroomSiteId}&grade=${StockGrade.SCRAP}`)
+      .set("Authorization", `Bearer ${tokens.aShowroom}`);
+    expect(scrapOnly.status).toBe(200);
+    expect(scrapOnly.body).toMatchObject({
+      available: "0",
+      seconds: "0",
+      scrap: "3.75",
+    });
+  });
+
   it("idempotency, caller-owned transaction rollback, and unavailable app DB 503", async () => {
     const app = makeTestApp();
     const key = `idem-${randomUUID()}`;
