@@ -158,6 +158,39 @@ describe("approveCount", () => {
     );
   });
 
+  it("posts only the saved count variance so later ledger movements are preserved", async () => {
+    mocks.listLineRecords.mockResolvedValue([
+      {
+        id: "line-1",
+        itemId: "item-1",
+        itemCode: "ITEM-1",
+        itemName: "Item 1",
+        tracksPieces: false,
+        locationId: "location-1",
+        locationCode: "MAIN",
+        grade: StockGrade.GOOD,
+        lengthMm: 0,
+        expectedQty: "100",
+        countedQty: "97",
+        expectedPieces: null,
+        countedPieces: null,
+        countedAt: new Date(),
+      },
+    ]);
+    const service = createCountService({ appPrisma });
+
+    await service.approveCount(auth, "count-1");
+
+    expect(mocks.postMovement).toHaveBeenCalledWith(
+      tx,
+      auth,
+      expect.objectContaining({
+        type: "COUNT_ADJUST",
+        lines: [expect.objectContaining({ itemId: "item-1", qty: "-3" })],
+      }),
+    );
+  });
+
   it("does not mark the count posted if the ledger rejects the adjustment", async () => {
     mocks.postMovement.mockRejectedValue(new Error("ledger rejected movement"));
     const service = createCountService({ appPrisma });

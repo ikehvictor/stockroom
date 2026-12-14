@@ -4,7 +4,6 @@ import {
   MovementType,
   Prisma,
   SiteKind,
-  CountStatus,
   StockGrade,
   UserRole,
   type PrismaClient,
@@ -37,6 +36,7 @@ import {
   type StockQuery,
   type StockReadOptions,
 } from "./types.js";
+import { isBucketBlinded, loadBlindScopes, type BlindScope } from "./count-scope.js";
 
 const movementWithLinesInclude = {
   lines: {
@@ -111,36 +111,6 @@ function isSiteAuthorizedForActor(
   if (ctx.role === UserRole.ADMINISTRATOR) return true;
   if (site.kind === SiteKind.TRANSIT) return site.active;
   return site.active && allowedSites.has(site.id);
-}
-
-/** A counter's own OPEN or SUBMITTED count hides stock figures for its scope (BRD R24). */
-const BLIND_COUNT_STATUSES = [CountStatus.OPEN, CountStatus.SUBMITTED];
-
-interface BlindScope {
-  siteId: string;
-  locationId: string | null;
-  categoryId: string | null;
-}
-
-async function loadBlindScopes(tx: Prisma.TransactionClient, ctx: AuthContext): Promise<BlindScope[]> {
-  return tx.count.findMany({
-    where: { companyId: ctx.companyId, countedBy: ctx.userId, status: { in: BLIND_COUNT_STATUSES } },
-    select: { siteId: true, locationId: true, categoryId: true },
-  });
-}
-
-function isBucketBlinded(
-  scopes: readonly BlindScope[],
-  bucket: { siteId: string; locationId: string; categoryId: string },
-): boolean {
-  // Legacy active counts without a target conservatively blind the whole site.
-  return scopes.some(
-    (s) =>
-      s.siteId === bucket.siteId &&
-      ((s.locationId === null && s.categoryId === null) ||
-        (s.locationId !== null && s.locationId === bucket.locationId) ||
-        (s.categoryId !== null && s.categoryId === bucket.categoryId)),
-  );
 }
 
 /** Movement-line filter matching every line inside a blind scope, or null when nothing is blind. */

@@ -11,6 +11,7 @@ import {
 } from "../../generated/prisma/client.js";
 import { withCompany } from "../../lib/with-company.js";
 import { postMovement } from "../ledger/service.js";
+import { loadBlindScopes } from "../ledger/count-scope.js";
 import {
   InsufficientStockError,
   REASON_CODES,
@@ -276,6 +277,53 @@ async function loadItems(db: Db, companyId: string, itemIds: string[]): Promise<
     throw new TransferError(404, "item_not_found", `Item ${missing} not found`);
   }
   return new Map(items.map((i) => [i.id, i]));
+}
+
+async function findBlindTransfers(
+  tx: Prisma.TransactionClient,
+  actor: Actor,
+  transfers: readonly Pick<TransferWithLines, "id" | "fromSiteId" | "toSiteId" | "transitLocationId">[],
+): Promise<Set<number>> {
+  if (transfers.length === 0) return new Set();
+
+  const scopes = await loadBlindScopes(tx, { companyId: actor.companyId, userId: actor.id });
+  if (scopes.length === 0) return new Set();
+
+  const [lines, transitLocations] = await Promise.all([
+    tx.transferLine.findMany({
+      where: { companyId: actor.companyId, transferId: { in: transfers.map((transfer) => transfer.id) } },
+      select: { transferId: true, item: { select: { categoryId: true } } },
+    }),
+    tx.location.findMany({
+      where: { companyId: actor.companyId, id: { in: transfers.map((transfer) => transfer.transitLocationId) } },
+      select: { id: true, siteId: true },
+    }),
+  ]);
+  const transitSiteByLocation = new Map(transitLocations.map((location) => [location.id, location.siteId]));
+  const categoriesByTransfer = new Map<number, Set<string>>();
+  for (const line of lines) {
+    const categories = categoriesByTransfer.get(line.transferId) ?? new Set<string>();
+    categories.add(line.item.categoryId);
+    categoriesByTransfer.set(line.transferId, categories);
+  }
+
+  return new Set(
+    transfers
+      .filter((transfer) =>
+        scopes.some((scope) => {
+          const transferSites = [
+            transfer.fromSiteId,
+            transfer.toSiteId,
+            transitSiteByLocation.get(transfer.transitLocationId),
+          ];
+          if (!transferSites.includes(scope.siteId)) return false;
+          // Source locations are not stored per line, so hide all transfers at the site.
+          if (scope.locationId !== null || scope.categoryId === null) return true;
+          return categoriesByTransfer.get(transfer.id)?.has(scope.categoryId) ?? false;
+        }),
+      )
+      .map((transfer) => transfer.id),
+  );
 }
 
 function requiresYard(item: ItemWithUnits): boolean {
@@ -827,13 +875,16 @@ export async function closeTransfer(
 }
 
 /* -------------------------------------------------------------------------- */
-/* Reading transfers (everyone may view every site, R2)                       */
+/* Reading transfers, while preserving blind count scopes (R2, R24)           */
 /* -------------------------------------------------------------------------- */
 
 export async function getTransfer(db: PrismaClient, actor: Actor, transferId: number): Promise<TransferView> {
-  const transfer = await withCompany(db, actor.companyId, (tx) =>
-    repo.findTransferById(tx, actor.companyId, transferId),
-  );
+  const transfer = await withCompany(db, actor.companyId, async (tx) => {
+    const row = await repo.findTransferById(tx, actor.companyId, transferId);
+    if (!row) return null;
+    const hiddenIds = await findBlindTransfers(tx, actor, [row]);
+    return hiddenIds.has(row.id) ? null : row;
+  });
   if (!transfer) throw notFound();
   return toTransferView(transfer);
 }
@@ -841,7 +892,8 @@ export async function getTransfer(db: PrismaClient, actor: Actor, transferId: nu
 export function listTransfers(db: PrismaClient, actor: Actor, input: ListTransfersInput) {
   return withCompany(db, actor.companyId, async (tx) => {
     const transfers = await repo.listTransfers(tx, actor.companyId, input);
-    return transfers.map((transfer) => {
+    const hiddenIds = await findBlindTransfers(tx, actor, transfers);
+    return transfers.filter((transfer) => !hiddenIds.has(transfer.id)).map((transfer) => {
       const {
         dispatchIdempotencyKey: _dispatchIdempotencyKey,
         dispatchPayloadHash: _dispatchPayloadHash,
@@ -856,17 +908,21 @@ export function listTransfers(db: PrismaClient, actor: Actor, input: ListTransfe
 
 /** Transfers still SHORT_OPEN, with only the lines that have a shortfall (R20). */
 export async function listOpenShortfalls(db: PrismaClient, actor: Actor, siteId?: string): Promise<TransferView[]> {
-  const rows = await withCompany(db, actor.companyId, (tx) =>
-    repo.listOpenShortfalls(tx, actor.companyId, siteId),
-  );
-  return rows.map(toTransferView);
+  return withCompany(db, actor.companyId, async (tx) => {
+    const rows = await repo.listOpenShortfalls(tx, actor.companyId, siteId);
+    const hiddenIds = await findBlindTransfers(tx, actor, rows);
+    return rows.filter((row) => !hiddenIds.has(row.id)).map(toTransferView);
+  });
 }
 
 /** The data for the printed yard transfer note (section 9). Printing itself is the screen's job. */
 export async function getTransferNote(db: PrismaClient, actor: Actor, transferId: number) {
-  const t = await withCompany(db, actor.companyId, (tx) =>
-    repo.findTransferForNote(tx, actor.companyId, transferId),
-  );
+  const t = await withCompany(db, actor.companyId, async (tx) => {
+    const row = await repo.findTransferForNote(tx, actor.companyId, transferId);
+    if (!row) return null;
+    const hiddenIds = await findBlindTransfers(tx, actor, [row]);
+    return hiddenIds.has(row.id) ? null : row;
+  });
   if (!t) throw notFound();
   return {
     number: t.number,
@@ -902,6 +958,32 @@ export async function getTransferNote(db: PrismaClient, actor: Actor, transferId
 /* Stock in transit (R19)                                                     */
 /* -------------------------------------------------------------------------- */
 
+function summarizeInTransit(
+  transfers: readonly TransferWithLines[],
+  hideNonGood: boolean,
+): { grade: StockGrade; lengthMm: number; qty: Prisma.Decimal; pieces: number }[] {
+  const totals = new Map<string, { grade: StockGrade; lengthMm: number; qty: Prisma.Decimal; pieces: number }>();
+  for (const transfer of transfers) {
+    for (const line of transfer.lines) {
+      if (hideNonGood && line.grade !== StockGrade.GOOD) continue;
+      const truck = onTruck(transfer.status, line);
+      if (truck.qty.isZero()) continue;
+      const lengthMm = line.lengthMm ?? 0;
+      const key = `${line.grade}|${lengthMm}`;
+      const total = totals.get(key) ?? {
+        grade: line.grade,
+        lengthMm,
+        qty: ZERO,
+        pieces: 0,
+      };
+      total.qty = total.qty.plus(truck.qty);
+      total.pieces += truck.pieces ?? 0;
+      totals.set(key, total);
+    }
+  }
+  return [...totals.values()];
+}
+
 /** What is on trucks for one item right now, and which transfers carry it. */
 export async function getInTransitStock(db: PrismaClient, actor: Actor, query: InTransitQuery) {
   return withCompany(db, actor.companyId, async (tx) => {
@@ -912,11 +994,15 @@ export async function getInTransitStock(db: PrismaClient, actor: Actor, query: I
       repo.sumInTransitByItem(tx, actor.companyId, item.id),
       repo.listInTransitForItem(tx, actor.companyId, item.id),
     ]);
+    const hiddenIds = await findBlindTransfers(tx, actor, allTransfers);
+    const visibleTransfers = allTransfers.filter((transfer) => !hiddenIds.has(transfer.id));
     const hideNonGood = actor.role === UserRole.SHOWROOM_MANAGER || actor.role === UserRole.SHOWROOM_STAFF;
-    const totals = hideNonGood
-      ? allTotals.filter((row) => row.grade === StockGrade.GOOD)
-      : allTotals;
-    const transfers = allTransfers
+    const totals = hiddenIds.size > 0
+      ? summarizeInTransit(visibleTransfers, hideNonGood)
+      : hideNonGood
+        ? allTotals.filter((row) => row.grade === StockGrade.GOOD)
+        : allTotals;
+    const transfers = visibleTransfers
       .map((transfer: TransferWithLines) => ({
         id: transfer.id,
         number: transfer.number,

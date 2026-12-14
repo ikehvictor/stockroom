@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  CountStatus,
   Prisma,
   SiteKind,
   StockGrade,
@@ -18,6 +19,7 @@ const mocks = vi.hoisted(() => ({
   reserveTransferNumber: vi.fn(),
   createTransitLocation: vi.fn(),
   createTransfer: vi.fn(),
+  findTransferById: vi.fn(),
   listTransfers: vi.fn(),
   sumInTransitByItem: vi.fn(),
   listInTransitForItem: vi.fn(),
@@ -36,6 +38,7 @@ vi.mock("../src/modules/transfers/repository.js", () => ({
   reserveTransferNumber: mocks.reserveTransferNumber,
   createTransitLocation: mocks.createTransitLocation,
   createTransfer: mocks.createTransfer,
+  findTransferById: mocks.findTransferById,
   listTransfers: mocks.listTransfers,
   sumInTransitByItem: mocks.sumInTransitByItem,
   listInTransitForItem: mocks.listInTransitForItem,
@@ -45,11 +48,21 @@ vi.mock("../src/modules/ledger/service.js", () => ({
   postMovement: mocks.postMovement,
 }));
 
-import { dispatchTransfer, getInTransitStock, listTransfers } from "../src/modules/transfers/service.js";
+import {
+  dispatchTransfer,
+  getInTransitStock,
+  getTransfer,
+  listTransfers,
+} from "../src/modules/transfers/service.js";
 
 describe("transfer integrations", () => {
   let transactionCommitted: boolean;
   const txMocks = {
+    count: {
+      findMany: vi.fn(),
+    },
+    transferLine: { findMany: vi.fn() },
+    location: { findMany: vi.fn() },
     userSite: { findFirst: vi.fn() },
     item: {
       findMany: vi.fn(),
@@ -64,6 +77,9 @@ describe("transfer integrations", () => {
     vi.clearAllMocks();
     transactionCommitted = false;
     persistedTransfer = undefined;
+    txMocks.count.findMany.mockResolvedValue([]);
+    txMocks.transferLine.findMany.mockResolvedValue([]);
+    txMocks.location.findMany.mockResolvedValue([]);
     mocks.findTransferByDispatchKey.mockResolvedValue(null);
     mocks.withCompany.mockImplementation(async (
       _db: PrismaClient,
@@ -76,7 +92,13 @@ describe("transfer integrations", () => {
     });
   });
 
-  it("publishes dispatch stock changes only after the company transaction commits", async () => {
+  it("allows dispatch during an open count and publishes stock changes after commit", async () => {
+    txMocks.count.findMany.mockResolvedValue([{
+      siteId: "site-from",
+      locationId: "location-from",
+      categoryId: null,
+      status: CountStatus.OPEN,
+    }]);
     const changedEvents = [
       { companyId: "company-1", itemId: "item-1", siteId: "site-from" },
       { companyId: "company-1", itemId: "item-1", siteId: "site-transit" },
@@ -143,6 +165,7 @@ describe("transfer integrations", () => {
     expect(first).not.toHaveProperty("dispatchPayloadHash");
     const storedTransfer = persistedTransfer;
     if (!storedTransfer) throw new Error("Expected dispatch to persist a transfer");
+    txMocks.count.findMany.mockResolvedValue([]);
     mocks.listTransfers.mockResolvedValueOnce([storedTransfer]);
     const listed = await listTransfers(prisma, actor, {});
     expect(listed[0]).not.toHaveProperty("dispatchIdempotencyKey");
@@ -186,7 +209,7 @@ describe("transfer integrations", () => {
   });
 
   it("hides non-GOOD in-transit stock and lines from showroom roles", async () => {
-    txMocks.item.findFirst.mockResolvedValue({ id: "item-1", baseUnit: "KG" });
+    txMocks.item.findFirst.mockResolvedValue({ id: "item-1", baseUnit: "KG", categoryId: "category-1" });
     mocks.sumInTransitByItem.mockResolvedValue([
       { grade: StockGrade.GOOD, qty: new Prisma.Decimal("3"), pieces: 0 },
       { grade: StockGrade.SECONDS, qty: new Prisma.Decimal("2"), pieces: 0 },
@@ -195,6 +218,7 @@ describe("transfer integrations", () => {
     mocks.listInTransitForItem.mockResolvedValue([{
       id: 21,
       number: "T-000021",
+      transitLocationId: "transit-location",
       status: TransferStatus.IN_TRANSIT,
       fromSiteId: "site-from",
       toSiteId: "site-to",
@@ -226,6 +250,67 @@ describe("transfer integrations", () => {
       StockGrade.GOOD,
       StockGrade.SECONDS,
       StockGrade.SCRAP,
+    ]);
+  });
+
+  it("filters in-transit data against the caller's active category count", async () => {
+    txMocks.count.findMany.mockResolvedValue([{
+      siteId: "site-from",
+      locationId: null,
+      categoryId: "category-1",
+      status: CountStatus.OPEN,
+    }]);
+    txMocks.item.findFirst.mockResolvedValue({ id: "item-1", baseUnit: "KG", categoryId: "category-1" });
+    mocks.sumInTransitByItem.mockResolvedValue([
+      { grade: StockGrade.GOOD, qty: new Prisma.Decimal("7"), pieces: 0 },
+    ]);
+    const transfer = {
+      id: 21,
+      number: "T-000021",
+      transitLocationId: "transit-location",
+      status: TransferStatus.IN_TRANSIT,
+      fromSiteId: "site-from",
+      toSiteId: "site-to",
+      dispatchedAt: new Date("2026-01-01T00:00:00Z"),
+      lines: [
+        { id: 1, itemId: "item-1", grade: StockGrade.GOOD, qty: new Prisma.Decimal("3"), pieces: null },
+      ],
+    };
+    const visibleTransfer = {
+      ...transfer,
+      id: 22,
+      number: "T-000022",
+      transitLocationId: "visible-transit-location",
+      fromSiteId: "site-other",
+      toSiteId: "site-destination",
+      lines: [
+        { id: 2, itemId: "item-1", grade: StockGrade.GOOD, qty: new Prisma.Decimal("4"), pieces: null },
+      ],
+    };
+    mocks.listInTransitForItem.mockResolvedValue([transfer, visibleTransfer]);
+    mocks.findTransferById.mockResolvedValue(transfer);
+    mocks.listTransfers.mockResolvedValue([transfer, visibleTransfer]);
+    txMocks.transferLine.findMany.mockResolvedValue([
+      { transferId: 21, item: { categoryId: "category-1" } },
+      { transferId: 22, item: { categoryId: "category-1" } },
+    ]);
+    txMocks.location.findMany.mockResolvedValue([
+      { id: "transit-location", siteId: "site-transit" },
+      { id: "visible-transit-location", siteId: "site-transit" },
+    ]);
+
+    const actor = {
+      id: "user-1",
+      companyId: "company-1",
+      role: UserRole.YARD_SUPERVISOR,
+      allowedSiteIds: ["site-from"],
+    };
+    const inTransit = await getInTransitStock(prisma, actor, { productId: "item-1" });
+    expect(inTransit.totalQty.toString()).toBe("4");
+    expect(inTransit.transfers.map((row) => row.id)).toEqual([22]);
+    await expect(getTransfer(prisma, actor, 21)).rejects.toMatchObject({ code: "transfer_not_found" });
+    await expect(listTransfers(prisma, actor, {})).resolves.toEqual([
+      expect.objectContaining({ id: 22 }),
     ]);
   });
 });
