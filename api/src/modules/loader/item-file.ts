@@ -54,7 +54,9 @@ export async function readItemFile(file: Buffer): Promise<RawRow[]> {
   try {
     data = (await readSheet(file)) as unknown[][];
   } catch (err) {
-    throw new ItemFileError(`Could not read the file as an Excel workbook: ${(err as Error).message}`);
+    // The parser's own message stays in the server log; the caller gets a plain one.
+    console.error(`[item-file] could not read workbook: ${(err as Error).message}`);
+    throw new ItemFileError("Could not read the file as an Excel workbook (.xlsx).");
   }
   const [header, ...body] = data;
   const found = (header ?? []).map((cell) => toRawCell(cell) ?? "");
