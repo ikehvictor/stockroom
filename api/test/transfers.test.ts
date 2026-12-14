@@ -21,9 +21,13 @@ const mocks = vi.hoisted(() => ({
   createTransfer: vi.fn(),
   findTransferById: vi.fn(),
   listTransfers: vi.fn(),
+  listOpenShortfalls: vi.fn(),
   sumInTransitByItem: vi.fn(),
   listInTransitForItem: vi.fn(),
   postMovement: vi.fn(),
+  claimForReceive: vi.fn(),
+  updateLineReceived: vi.fn(),
+  claimForClose: vi.fn(),
 }));
 
 vi.mock("../src/lib/with-company.js", () => ({
@@ -40,8 +44,12 @@ vi.mock("../src/modules/transfers/repository.js", () => ({
   createTransfer: mocks.createTransfer,
   findTransferById: mocks.findTransferById,
   listTransfers: mocks.listTransfers,
+  listOpenShortfalls: mocks.listOpenShortfalls,
   sumInTransitByItem: mocks.sumInTransitByItem,
   listInTransitForItem: mocks.listInTransitForItem,
+  claimForReceive: mocks.claimForReceive,
+  updateLineReceived: mocks.updateLineReceived,
+  claimForClose: mocks.claimForClose,
 }));
 
 vi.mock("../src/modules/ledger/service.js", () => ({
@@ -49,10 +57,13 @@ vi.mock("../src/modules/ledger/service.js", () => ({
 }));
 
 import {
+  closeTransfer,
   dispatchTransfer,
   getInTransitStock,
   getTransfer,
   listTransfers,
+  listOpenShortfalls,
+  receiveTransfer,
 } from "../src/modules/transfers/service.js";
 
 describe("transfer integrations", () => {
@@ -192,7 +203,20 @@ describe("transfer integrations", () => {
 
     sites["site-from"] = { id: "site-from", kind: SiteKind.SHOWROOM, active: true };
     sites["site-to"] = { id: "site-to", kind: SiteKind.SHOWROOM, active: true };
-    await expect(dispatchTransfer(prisma, actor, input, notify)).resolves.toBeDefined();
+    await expect(
+      dispatchTransfer(prisma, { ...actor, role: UserRole.SHOWROOM_MANAGER }, input, notify),
+    ).resolves.toBeDefined();
+
+    txMocks.userSite.findFirst.mockClear();
+    await expect(
+      dispatchTransfer(
+        prisma,
+        { id: actor.id, companyId: actor.companyId, role: UserRole.ADMINISTRATOR },
+        input,
+        notify,
+      ),
+    ).resolves.toBeDefined();
+    expect(txMocks.userSite.findFirst).not.toHaveBeenCalled();
 
     txMocks.item.findMany.mockResolvedValue([{
       id: "item-1",
@@ -251,6 +275,244 @@ describe("transfer integrations", () => {
       StockGrade.SECONDS,
       StockGrade.SCRAP,
     ]);
+  });
+
+  it.each([
+    { receivedQty: "100", receivedPieces: 9, shortfallQty: "0", shortfallPieces: 1 },
+    { receivedQty: "99", receivedPieces: 10, shortfallQty: "1", shortfallPieces: 0 },
+  ])(
+    "receives steel when quantity and piece shortfalls differ ($shortfallQty kg, $shortfallPieces pieces)",
+    async ({ receivedQty, receivedPieces, shortfallQty, shortfallPieces }) => {
+      const line = {
+        id: 31,
+        itemId: "steel-1",
+        grade: StockGrade.GOOD,
+        lengthMm: 6000,
+        qty: new Prisma.Decimal("100"),
+        pieces: 10,
+        receivedQty: null,
+        receivedPieces: null,
+        shortfallQty: null,
+      };
+      const openTransfer = {
+        id: 21,
+        companyId: "company-1",
+        number: "T-000021",
+        fromSiteId: "site-yard",
+        toSiteId: "site-showroom",
+        transitLocationId: "location-transit",
+        status: TransferStatus.IN_TRANSIT,
+        weightOutKg: new Prisma.Decimal("100"),
+        weightInKg: null,
+        lines: [line],
+      } as unknown as TransferWithLines;
+      mocks.findTransferById
+        .mockResolvedValueOnce(openTransfer)
+        .mockResolvedValueOnce({
+          ...openTransfer,
+          status: TransferStatus.SHORT_OPEN,
+          weightInKg: new Prisma.Decimal("100"),
+          lines: [{
+            ...line,
+            receivedQty: new Prisma.Decimal(receivedQty),
+            receivedPieces,
+            shortfallQty: new Prisma.Decimal(shortfallQty),
+          }],
+        });
+      mocks.findTransitSite.mockResolvedValue({ id: "site-transit" });
+      mocks.findDefaultLocation.mockResolvedValue({ id: "location-destination" });
+      mocks.claimForReceive.mockResolvedValue(true);
+      mocks.updateLineReceived.mockResolvedValue(true);
+      mocks.postMovement.mockResolvedValue({ changedEvents: [] });
+      txMocks.userSite.findFirst.mockResolvedValue({ siteId: "site-showroom" });
+
+      await expect(
+        receiveTransfer(
+          prisma,
+          {
+            id: "manager-1",
+            companyId: "company-1",
+            role: UserRole.SHOWROOM_MANAGER,
+            allowedSiteIds: ["site-showroom"],
+          },
+          21,
+          {
+            weightInKg: "100",
+            lines: [{
+              lineId: 31,
+              receivedQty,
+              receivedPieces,
+              reasonCode: "MISCOUNT",
+            }],
+          },
+        ),
+      ).resolves.toBeDefined();
+
+      expect(mocks.postMovement).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.anything(),
+        expect.objectContaining({
+          type: "TRANSFER_IN",
+          lines: expect.arrayContaining([
+            expect.objectContaining({
+              siteId: "site-transit",
+              qty: new Prisma.Decimal(receivedQty).neg().toString(),
+              pieces: -receivedPieces,
+            }),
+            expect.objectContaining({
+              siteId: "site-showroom",
+              qty: receivedQty,
+              pieces: receivedPieces,
+            }),
+          ]),
+        }),
+      );
+      expect(mocks.updateLineReceived).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          receivedQty: new Prisma.Decimal(receivedQty),
+          receivedPieces,
+          shortfallQty: new Prisma.Decimal(shortfallQty),
+        }),
+      );
+      expect(shortfallPieces).toBe(10 - receivedPieces);
+    },
+  );
+
+  it("allows showroom managers to close shortfalls at their assigned transfer site", async () => {
+    const shortTransfer = {
+      id: 21,
+      companyId: "company-1",
+      number: "T-000021",
+      fromSiteId: "site-yard",
+      toSiteId: "site-showroom",
+      transitLocationId: "location-transit",
+      status: TransferStatus.SHORT_OPEN,
+      lines: [{
+        id: 31,
+        itemId: "steel-1",
+        grade: StockGrade.GOOD,
+        lengthMm: 6000,
+        qty: new Prisma.Decimal("100"),
+        pieces: 10,
+        receivedQty: new Prisma.Decimal("100"),
+        receivedPieces: 9,
+        shortfallQty: new Prisma.Decimal("0"),
+      }],
+    } as unknown as TransferWithLines;
+    mocks.findTransferById
+      .mockResolvedValueOnce(shortTransfer)
+      .mockResolvedValueOnce({ ...shortTransfer, status: TransferStatus.CLOSED });
+    mocks.claimForClose.mockResolvedValue(true);
+    mocks.findTransitSite.mockResolvedValue({ id: "site-transit" });
+    mocks.postMovement.mockResolvedValue({ changedEvents: [] });
+    txMocks.userSite.findFirst.mockResolvedValue({ siteId: "site-showroom" });
+
+    await expect(
+      closeTransfer(
+        prisma,
+        {
+          id: "manager-1",
+          companyId: "company-1",
+          role: UserRole.SHOWROOM_MANAGER,
+          allowedSiteIds: ["site-showroom"],
+        },
+        21,
+        { reasonCode: "MISCOUNT" },
+      ),
+    ).resolves.toBeDefined();
+    expect(mocks.claimForClose).toHaveBeenCalledWith(
+      expect.anything(),
+      { companyId: "company-1", id: 21, supervisorNote: undefined },
+    );
+    expect(mocks.postMovement).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({
+        type: "TRANSFER_SHORT",
+        lines: [expect.objectContaining({ qty: "0", pieces: -1 })],
+      }),
+    );
+  });
+
+  it("keeps a pieces-only shortfall visible in in-transit stock", async () => {
+    const pieceShortTransfer = {
+      id: 21,
+      number: "T-000021",
+      transitLocationId: "location-transit",
+      status: TransferStatus.SHORT_OPEN,
+      fromSiteId: "site-yard",
+      toSiteId: "site-showroom",
+      dispatchedAt: new Date("2026-12-10T00:00:00.000Z"),
+      lines: [{
+        id: 31,
+        itemId: "steel-1",
+        grade: StockGrade.GOOD,
+        lengthMm: 6000,
+        qty: new Prisma.Decimal("100"),
+        pieces: 10,
+        receivedQty: new Prisma.Decimal("100"),
+        receivedPieces: 9,
+        shortfallQty: new Prisma.Decimal("0"),
+      }],
+    };
+    txMocks.item.findFirst.mockResolvedValue({
+      id: "steel-1",
+      baseUnit: "KG",
+      categoryId: "category-steel",
+    });
+    mocks.sumInTransitByItem.mockResolvedValue([
+      { grade: StockGrade.GOOD, lengthMm: 6000, qty: new Prisma.Decimal("0"), pieces: 1 },
+    ]);
+    mocks.listInTransitForItem.mockResolvedValue([pieceShortTransfer] as never);
+
+    const result = await getInTransitStock(
+      prisma,
+      { id: "yard-1", companyId: "company-1", role: UserRole.YARD_SUPERVISOR },
+      { productId: "steel-1" },
+    );
+
+    expect(result.totals).toEqual([
+      expect.objectContaining({ grade: StockGrade.GOOD, qty: new Prisma.Decimal("0"), pieces: 1 }),
+    ]);
+    expect(result.transfers[0]?.lines[0]).toMatchObject({
+      inTransitQty: new Prisma.Decimal("0"),
+      inTransitPieces: 1,
+    });
+  });
+
+  it("includes pieces-only lines in the open shortfalls list", async () => {
+    mocks.listOpenShortfalls.mockResolvedValue([{
+      id: 21,
+      number: "T-000021",
+      transitLocationId: "location-transit",
+      status: TransferStatus.SHORT_OPEN,
+      fromSiteId: "site-yard",
+      toSiteId: "site-showroom",
+      lines: [{
+        id: 31,
+        itemId: "steel-1",
+        grade: StockGrade.GOOD,
+        lengthMm: 6000,
+        qty: new Prisma.Decimal("100"),
+        pieces: 10,
+        receivedQty: new Prisma.Decimal("100"),
+        receivedPieces: 9,
+        shortfallQty: new Prisma.Decimal("0"),
+      }],
+    }]);
+
+    const result = await listOpenShortfalls(
+      prisma,
+      { id: "yard-1", companyId: "company-1", role: UserRole.YARD_SUPERVISOR },
+    );
+
+    expect(result).toHaveLength(1);
+    expect(result[0]?.lines).toHaveLength(1);
+    expect(result[0]?.lines[0]).toMatchObject({
+      inTransitQty: new Prisma.Decimal("0"),
+      inTransitPieces: 1,
+    });
   });
 
   it("filters in-transit data against the caller's active category count", async () => {

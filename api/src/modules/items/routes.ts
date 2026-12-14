@@ -60,6 +60,7 @@ function rethrow(err: unknown): never {
 /**
  * Read-only item master for the web app:
  * - GET /api/v1/items?search=&categoryId=&brandId=&limit=&offset=
+ * - GET /api/v1/products?search= (fixed LogicVeda A.3 address)
  * - GET /api/v1/items/facets: totals by group, brand and unit
  */
 export function createItemsRouter(deps: ItemsRouterDeps): Router {
@@ -119,7 +120,7 @@ export function createItemsRouter(deps: ItemsRouterDeps): Router {
     res.json(body);
   });
 
-  router.get("/items", signedIn, async (req: Request, res: Response, next: NextFunction) => {
+  const listItems: RequestHandler = async (req: Request, res: Response, next: NextFunction) => {
     const parsed = ListItemsQuerySchema.safeParse(req.query);
     if (!parsed.success) {
       const issue = parsed.error.issues[0];
@@ -173,7 +174,9 @@ export function createItemsRouter(deps: ItemsRouterDeps): Router {
       active: r.active,
     }));
     res.json({ items, total, limit, offset });
-  });
+  };
+  router.get("/items", signedIn, listItems);
+  router.get("/products", signedIn, listItems);
 
   return router;
 }

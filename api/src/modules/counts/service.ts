@@ -138,6 +138,18 @@ const DEFAULT_LIST_LIMIT = 50;
 
 /** Roles that may review, approve, reject and post a count: the same roles the ledger lets post COUNT_ADJUST. */
 const APPROVER_ROLES: readonly UserRole[] = MOVEMENT_ROLES[MovementType.COUNT_ADJUST];
+const COUNTER_ROLES: readonly UserRole[] = [
+  UserRole.ADMINISTRATOR,
+  UserRole.YARD_SUPERVISOR,
+  UserRole.SHOWROOM_MANAGER,
+  UserRole.SHOWROOM_STAFF,
+];
+
+function requireCounterRole(auth: AuthContext): void {
+  if (!COUNTER_ROLES.includes(auth.role)) {
+    throw new CountError(403, "role_not_authorized", `Role ${auth.role} cannot access counts`);
+  }
+}
 
 /** BRD R25 / rule 6 / acceptance 9: up to 0.5% of expected may be approved by a showroom manager or yard supervisor. */
 const MANAGER_VARIANCE_RATIO = new Decimal("0.005");
@@ -278,14 +290,7 @@ function buildAdjustmentLines(
   const lines: PostMovementInput["lines"] = [];
   for (const rec of records) {
     const variance = lineVariance(rec);
-    if (variance.qty.isZero()) {
-      if (variance.pieces !== null && variance.pieces !== 0) {
-        throw new CountError(
-          409,
-          "unpostable_variance",
-          `Item ${rec.itemCode}: pieces differ but the quantity matches, so it cannot be posted`,
-        );
-      }
+    if (variance.qty.isZero() && (variance.pieces ?? 0) === 0) {
       continue;
     }
     lines.push({
@@ -339,8 +344,9 @@ export function createCountService(deps: CountServiceDeps) {
   return {
     /** The authenticated user becomes the counter (self-assignment). */
     async createCount(auth: AuthContext, input: CreateCountInput): Promise<CountDTO> {
+      requireCounterRole(auth);
       // Checked before touching the DB, so a foreign siteId never reaches Prisma.
-      if (!auth.allowedSiteIds?.includes(input.siteId)) {
+      if (auth.role !== UserRole.ADMINISTRATOR && !auth.allowedSiteIds?.includes(input.siteId)) {
         throw new CountError(403, "site_not_permitted", "You are not assigned to this site");
       }
 
@@ -395,6 +401,7 @@ export function createCountService(deps: CountServiceDeps) {
      * on the server; the request can never supply it, and the response never returns it.
      */
     async addLines(auth: AuthContext, countId: string, input: AddCountLinesInput): Promise<CountLineDTO[]> {
+      requireCounterRole(auth);
       const lines = parseLines(input);
 
       return withCompany(deps.appPrisma, auth.companyId, async (tx) => {
@@ -402,7 +409,7 @@ export function createCountService(deps: CountServiceDeps) {
         if (count.counted_by !== auth.userId) {
           throw new CountError(403, "not_the_counter", "Only the counter of this count can add lines");
         }
-        if (!auth.allowedSiteIds?.includes(count.site_id)) {
+        if (auth.role !== UserRole.ADMINISTRATOR && !auth.allowedSiteIds?.includes(count.site_id)) {
           throw new CountError(403, "site_not_permitted", "You are not assigned to this site");
         }
         if (count.status !== CountStatus.OPEN) {
@@ -506,6 +513,7 @@ export function createCountService(deps: CountServiceDeps) {
      * everyone else sees only the counts they are counting. Headers only, no quantities.
      */
     async listCounts(auth: AuthContext, input: ListCountsInput): Promise<CountSummaryDTO[]> {
+      requireCounterRole(auth);
       const isApprover = APPROVER_ROLES.includes(auth.role);
       if (isApprover && input.siteId && !canActOnSite(auth, input.siteId)) {
         throw new CountError(403, "site_not_permitted", "You are not assigned to this site");
@@ -530,6 +538,7 @@ export function createCountService(deps: CountServiceDeps) {
      * An eligible approver gets expected, counted and variance for every line.
      */
     async getCount(auth: AuthContext, countId: string): Promise<CountDetail> {
+      requireCounterRole(auth);
       return withCompany(deps.appPrisma, auth.companyId, async (tx) => {
         const count = await findCountSummary(tx, auth.companyId, countId);
         if (!count) {
@@ -560,12 +569,13 @@ export function createCountService(deps: CountServiceDeps) {
 
     /** Step 4. Only the counter, only while OPEN, and only with at least one line. */
     async submitCount(auth: AuthContext, countId: string): Promise<CountSummaryDTO> {
+      requireCounterRole(auth);
       return withCompany(deps.appPrisma, auth.companyId, async (tx) => {
         const count = await loadLocked(tx, auth, countId);
         if (count.counted_by !== auth.userId) {
           throw new CountError(403, "not_the_counter", "Only the counter of this count can submit it");
         }
-        if (!auth.allowedSiteIds?.includes(count.site_id)) {
+        if (auth.role !== UserRole.ADMINISTRATOR && !auth.allowedSiteIds?.includes(count.site_id)) {
           throw new CountError(403, "site_not_permitted", "You are not assigned to this site");
         }
         if (count.status !== CountStatus.OPEN) {

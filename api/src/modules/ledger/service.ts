@@ -215,10 +215,16 @@ function validateAndNormalizeInput(rawInput: PostMovementInput): {
   const lines: ParsedLine[] = data.lines.map((line, index) => {
     const qty = parseExactDecimal(line.qty, {
       allowNegative: true,
-      allowZero: false,
+      allowZero: true,
       maxScale: 3,
       field: `lines[${index}].qty`,
     });
+    if (qty.isZero() && (line.pieces ?? 0) === 0) {
+      throw new LedgerValidationError(
+        "invalid_movement",
+        `lines[${index}] must change quantity or pieces`,
+      );
+    }
     const unitCost =
       line.unitCost === undefined
         ? null
@@ -441,12 +447,16 @@ export async function postMovement(
       );
     }
     if (item.tracksPieces && line.pieces !== null) {
-      const sameSign =
-        (line.qty.isPositive() && line.pieces > 0) || (line.qty.isNegative() && line.pieces < 0);
-      if (!sameSign) {
+      const signMatches =
+        line.qty.isZero()
+          ? line.pieces !== 0
+          : line.pieces === 0 ||
+            (line.qty.isPositive() && line.pieces > 0) ||
+            (line.qty.isNegative() && line.pieces < 0);
+      if (!signMatches) {
         throw new LedgerValidationError(
           "piece_quantity_mismatch",
-          "Piece count must match the sign of quantity and be non-zero",
+          "Piece count must be zero or have the same sign as quantity",
         );
       }
     }
@@ -569,13 +579,6 @@ export async function postMovement(
         available: blind ? null : currentQty.toFixed(),
         requested: bucket.deltaQty.neg().toFixed(),
       });
-    }
-
-    if (locked.tracks_pieces && (nextPieces === 0) !== nextQty.isZero()) {
-      throw new LedgerValidationError(
-        "piece_quantity_mismatch",
-        "Weight and piece counts must reach zero together for piece-tracked items",
-      );
     }
 
     pendingBalanceUpdates.push({

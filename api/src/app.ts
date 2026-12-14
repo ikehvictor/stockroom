@@ -115,8 +115,8 @@ export function createApp(deps: AppDeps): Express {
     app.use("/api/v1", createImportsRouter(deps.imports));
   }
   if (deps.counts) {
-  app.use("/api/v1/counts", createCountsRouter(deps.counts));
-}
+    app.use("/api/v1", createCountsRouter(deps.counts));
+  }
   if (deps.transfers) {
     app.use("/api/v1", createTransferRouter(deps.transfers));
   }

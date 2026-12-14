@@ -330,7 +330,7 @@ export async function insertCountLines(
       itemId: r.itemId,
       locationId: r.locationId,
       grade: r.grade,
-      lengthMm: r.lengthMm,
+      lengthMm: r.lengthMm === 0 ? null : r.lengthMm,
       expectedQty: r.expectedQty,
       countedQty: r.countedQty,
       expectedPieces: r.expectedPieces,

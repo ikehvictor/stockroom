@@ -149,9 +149,17 @@ export function assertStep(step: TransferStep, current: TransferStatus): void {
 /* Who may do what                                                            */
 /* -------------------------------------------------------------------------- */
 
-const DISPATCH_ROLES: readonly UserRole[] = [UserRole.YARD_SUPERVISOR, UserRole.ADMINISTRATOR];
+const DISPATCH_ROLES: readonly UserRole[] = [
+  UserRole.YARD_SUPERVISOR,
+  UserRole.SHOWROOM_MANAGER,
+  UserRole.ADMINISTRATOR,
+];
 const RECEIVE_ROLES: readonly UserRole[] = [UserRole.SHOWROOM_MANAGER, UserRole.YARD_SUPERVISOR, UserRole.ADMINISTRATOR];
-const CLOSE_ROLES: readonly UserRole[] = [UserRole.YARD_SUPERVISOR, UserRole.ADMINISTRATOR];
+const CLOSE_ROLES: readonly UserRole[] = [
+  UserRole.SHOWROOM_MANAGER,
+  UserRole.YARD_SUPERVISOR,
+  UserRole.ADMINISTRATOR,
+];
 const REQUEST_ROLES: readonly UserRole[] = [UserRole.SHOWROOM_MANAGER, UserRole.ADMINISTRATOR];
 const FULFIL_ROLES: readonly UserRole[] = [UserRole.YARD_SUPERVISOR, UserRole.ADMINISTRATOR];
 
@@ -167,6 +175,8 @@ function assertRole(actor: Actor, allowed: readonly UserRole[]): void {
 
 /** R2: a user can act only at their own sites. Pass every site that would count. */
 async function assertAtSite(db: Db, actor: Actor, siteIds: string[]): Promise<void> {
+  if (actor.role === UserRole.ADMINISTRATOR) return;
+
   const row = await db.userSite.findFirst({
     where: { companyId: actor.companyId, userId: actor.id, siteId: { in: siteIds } },
     select: { siteId: true },
@@ -906,12 +916,22 @@ export function listTransfers(db: PrismaClient, actor: Actor, input: ListTransfe
   });
 }
 
-/** Transfers still SHORT_OPEN, with only the lines that have a shortfall (R20). */
+/** Transfers still SHORT_OPEN, with lines short in quantity or pieces (R20). */
 export async function listOpenShortfalls(db: PrismaClient, actor: Actor, siteId?: string): Promise<TransferView[]> {
   return withCompany(db, actor.companyId, async (tx) => {
     const rows = await repo.listOpenShortfalls(tx, actor.companyId, siteId);
     const hiddenIds = await findBlindTransfers(tx, actor, rows);
-    return rows.filter((row) => !hiddenIds.has(row.id)).map(toTransferView);
+    return rows
+      .filter((row) => !hiddenIds.has(row.id))
+      .map((row) => ({
+        ...row,
+        lines: row.lines.filter((line) => {
+          const piecesShort =
+            line.pieces !== null && line.pieces > (line.receivedPieces ?? 0);
+          return (line.shortfallQty ?? ZERO).gt(0) || piecesShort;
+        }),
+      }))
+      .map(toTransferView);
   });
 }
 
@@ -967,7 +987,7 @@ function summarizeInTransit(
     for (const line of transfer.lines) {
       if (hideNonGood && line.grade !== StockGrade.GOOD) continue;
       const truck = onTruck(transfer.status, line);
-      if (truck.qty.isZero()) continue;
+      if (truck.qty.isZero() && (truck.pieces ?? 0) === 0) continue;
       const lengthMm = line.lengthMm ?? 0;
       const key = `${line.grade}|${lengthMm}`;
       const total = totals.get(key) ?? {

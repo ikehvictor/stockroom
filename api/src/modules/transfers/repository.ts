@@ -200,7 +200,7 @@ export function listTransfers(db: Db, companyId: string, filter: ListTransfersFi
   });
 }
 
-/** Transfers that are still SHORT_OPEN, with only the lines that have a shortfall (R20). */
+/** Transfers that are still SHORT_OPEN. Filter their short lines in the service so piece-only shortages are included. */
 export function listOpenShortfalls(db: Db, companyId: string, siteId?: string) {
   return db.transfer.findMany({
     where: {
@@ -208,7 +208,7 @@ export function listOpenShortfalls(db: Db, companyId: string, siteId?: string) {
       status: TransferStatus.SHORT_OPEN,
       ...(siteId ? { OR: [{ fromSiteId: siteId }, { toSiteId: siteId }] } : {}),
     },
-    include: { lines: { where: { shortfallQty: { gt: 0 } }, ...orderLinesById } },
+    include: { lines: orderLinesById },
     orderBy: [{ dispatchedAt: "desc" }, { id: "desc" }],
   });
 }
@@ -298,7 +298,7 @@ export async function sumInTransitByItem(db: Db, companyId: string, itemId: stri
       qty: row._sum.qty ?? new Prisma.Decimal(0),
       pieces: row._sum.pieces ?? 0,
     }))
-    .filter((row) => !row.qty.isZero());
+    .filter((row) => !row.qty.isZero() || row.pieces !== 0);
 }
 
 /**

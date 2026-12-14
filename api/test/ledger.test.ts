@@ -3,10 +3,10 @@ import { describe, expect, it, vi } from "vitest";
 import { createApp, type HealthProbe } from "../src/app.js";
 import {
   MovementType,
+  Prisma,
   SiteKind,
   StockGrade,
   UserRole,
-  type Prisma,
   type PrismaClient,
 } from "../src/generated/prisma/client.js";
 import {
@@ -47,6 +47,94 @@ describe("parseExactDecimal", () => {
 });
 
 describe("ledger route security and append-only surface", () => {
+  it.each([
+    { qty: "0", pieces: -1, balanceQty: "0", balancePieces: 1, nextQty: "0.000", nextPieces: 0 },
+    { qty: "-1", pieces: 0, balanceQty: "1", balancePieces: 1, nextQty: "0.000", nextPieces: 1 },
+  ])(
+    "posts an independent tracked-stock movement (qty=$qty, pieces=$pieces)",
+    async ({ qty, pieces, balanceQty, balancePieces, nextQty, nextPieces }) => {
+      const tx = {
+        appUser: { findUnique: vi.fn(async () => ({ id: "user-1", active: true })) },
+        item: {
+          findMany: vi.fn(async () => [{
+            id: "item-1",
+            tracksPieces: true,
+            active: true,
+            categoryId: "category-1",
+          }]),
+        },
+        site: {
+          findMany: vi.fn(async () => [{
+            id: "site-1",
+            kind: SiteKind.TRANSIT,
+            active: true,
+          }]),
+        },
+        location: {
+          findMany: vi.fn(async () => [{
+            id: "location-1",
+            siteId: "site-1",
+            active: true,
+          }]),
+        },
+        movement: {
+          create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => ({
+            ...data,
+            id: "movement-1",
+            seq: 1n,
+            createdAt: new Date("2026-12-10T00:00:00.000Z"),
+          })),
+        },
+        movementLine: {
+          createManyAndReturn: vi.fn(async ({ data }: { data: Record<string, unknown>[] }) =>
+            data.map((line, index) => ({
+              ...line,
+              id: `line-${index + 1}`,
+              qty: new Prisma.Decimal(String(line.qty)),
+              unitCost: null,
+            })),
+          ),
+        },
+        stockBalance: { update: vi.fn(async () => ({})) },
+        $executeRaw: vi.fn(async () => 1),
+        $queryRaw: vi.fn(async () => [{
+          id: "balance-1",
+          qty: balanceQty,
+          pieces: balancePieces,
+          tracks_pieces: true,
+          version: 0,
+        }]),
+      } as unknown as Prisma.TransactionClient;
+
+      await expect(
+        postMovement(
+          tx,
+          {
+            companyId: "company-1",
+            userId: "user-1",
+            role: UserRole.ADMINISTRATOR,
+          },
+          {
+            type: MovementType.TRANSFER_SHORT,
+            lines: [{
+              itemId: "item-1",
+              siteId: "site-1",
+              locationId: "location-1",
+              qty,
+              pieces,
+            }],
+          },
+        ),
+      ).resolves.toMatchObject({ movement: { id: "movement-1" } });
+
+      expect(tx.stockBalance.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: { qty: nextQty, pieces: nextPieces, version: { increment: 1 } },
+        }),
+      );
+    },
+  );
+
   it("excludes movements containing lines in the caller's blind count scope", async () => {
     const findMany = vi.fn(async () => []);
     const mockTx = {

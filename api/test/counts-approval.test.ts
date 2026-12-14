@@ -59,7 +59,11 @@ vi.mock("../src/modules/ledger/service.js", () => ({
 import { createCountService } from "../src/modules/counts/service.js";
 
 describe("approveCount", () => {
-  const tx = { $queryRaw: vi.fn() } as unknown as Prisma.TransactionClient;
+  const locationFindFirst = vi.fn();
+  const tx = {
+    $queryRaw: vi.fn(),
+    location: { findFirst: locationFindFirst },
+  } as unknown as Prisma.TransactionClient;
   const appPrisma = { $transaction: vi.fn() } as unknown as PrismaClient;
   const auth = {
     companyId: "company-1",
@@ -128,6 +132,48 @@ describe("approveCount", () => {
       movement: { id: "movement-1" },
       changedEvents: [],
     });
+    locationFindFirst.mockResolvedValue({ id: "location-1" });
+  });
+
+  it.each([UserRole.PURCHASE, UserRole.VIEWER])(
+    "does not allow %s to open a count",
+    async (role) => {
+      const service = createCountService({ appPrisma });
+
+      await expect(
+        service.createCount(
+          { companyId: "company-1", userId: "user-1", role },
+          {
+            siteId: "site-1",
+            scope: CountScope.LOCATION,
+            locationId: "location-1",
+          },
+        ),
+      ).rejects.toMatchObject({ code: "role_not_authorized" });
+      await expect(
+        service.listCounts({ companyId: "company-1", userId: "user-1", role }, {}),
+      ).rejects.toMatchObject({ code: "role_not_authorized" });
+
+      expect(mocks.withCompany).not.toHaveBeenCalled();
+    },
+  );
+
+  it("allows an administrator to open a count without a site assignment", async () => {
+    const service = createCountService({ appPrisma });
+
+    await service.createCount(
+      { companyId: "company-1", userId: "admin-1", role: UserRole.ADMINISTRATOR },
+      {
+        siteId: "site-1",
+        scope: CountScope.LOCATION,
+        locationId: "location-1",
+      },
+    );
+
+    expect(mocks.createOpenCount).toHaveBeenCalledWith(
+      tx,
+      expect.objectContaining({ companyId: "company-1", siteId: "site-1", countedBy: "admin-1" }),
+    );
   });
 
   it("posts the approved variance and marks the count posted in the same transaction", async () => {
@@ -187,6 +233,39 @@ describe("approveCount", () => {
       expect.objectContaining({
         type: "COUNT_ADJUST",
         lines: [expect.objectContaining({ itemId: "item-1", qty: "-3" })],
+      }),
+    );
+  });
+
+  it("posts a pieces-only count variance when the weight matches", async () => {
+    mocks.listLineRecords.mockResolvedValue([
+      {
+        id: "line-1",
+        itemId: "item-1",
+        itemCode: "STEEL-1",
+        itemName: "Steel bar",
+        tracksPieces: true,
+        locationId: "location-1",
+        locationCode: "MAIN",
+        grade: StockGrade.GOOD,
+        lengthMm: 6000,
+        expectedQty: "100",
+        countedQty: "100",
+        expectedPieces: 10,
+        countedPieces: 9,
+        countedAt: new Date(),
+      },
+    ]);
+    const service = createCountService({ appPrisma });
+
+    await service.approveCount(auth, "count-1");
+
+    expect(mocks.postMovement).toHaveBeenCalledWith(
+      tx,
+      auth,
+      expect.objectContaining({
+        type: "COUNT_ADJUST",
+        lines: [expect.objectContaining({ itemId: "item-1", qty: "0", pieces: -1 })],
       }),
     );
   });
