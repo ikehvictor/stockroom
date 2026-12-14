@@ -75,6 +75,11 @@ const app = createApp({
     authenticate,
     onStockChanged: (events) => notifyStockChanged(events),
   },
+  receiving: {
+    prisma: appPrisma,
+    authenticate,
+    onStockChanged: (events) => notifyStockChanged(events),
+  },
 });
 
 const httpServer = createServer(app);

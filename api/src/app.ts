@@ -7,6 +7,7 @@ import { createAuthRouter, type AuthRouterDeps } from "./modules/auth/routes.js"
 import { createLedgerRouter, type LedgerRouterDeps } from "./modules/ledger/routes.js";
 import { createItemsRouter, type ItemsRouterDeps } from "./modules/items/routes.js";
 import { createImportsRouter, type ImportsRouterDeps } from "./modules/loader/routes.js";
+import { createReceivingRouter, type ReceivingRouterDeps } from "./modules/receiving/routes.js";
 
 /** A dependency the health check probes. Resolves when up, rejects when down. */
 export type HealthProbe = () => Promise<unknown>;
@@ -30,6 +31,8 @@ export interface AppDeps {
   items?: ItemsRouterDeps;
   /** Optional item file upload for Administrators (design section 6). */
   imports?: ImportsRouterDeps;
+  /** Optional purchase orders and receiving (design section 4). */
+  receiving?: ReceivingRouterDeps;
   /** Write one log line per API request (id, method, path, status, time). */
   logRequests?: boolean;
   /**
@@ -108,6 +111,10 @@ export function createApp(deps: AppDeps): Express {
 
   if (deps.imports) {
     app.use("/api/v1", createImportsRouter(deps.imports));
+  }
+
+  if (deps.receiving) {
+    app.use("/api/v1", createReceivingRouter(deps.receiving));
   }
 
   if (deps.ledger) {
