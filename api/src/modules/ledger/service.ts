@@ -1063,15 +1063,6 @@ export async function getMovementById(
   if (!row) {
     throw new LedgerNotFoundError(`Movement ${movementId} not found`);
   }
-  const blindFilter = blindLineFilter(await loadBlindScopes(tx, ctx));
-  if (blindFilter) {
-    const hidden = await tx.movementLine.count({
-      where: { companyId: ctx.companyId, movementId: row.id, ...blindFilter },
-    });
-    if (hidden > 0) {
-      throw new LedgerNotFoundError(`Movement ${movementId} not found`);
-    }
-  }
   if (ctx.role !== UserRole.ADMINISTRATOR) {
     const allowedSites = new Set(ctx.allowedSiteIds ?? []);
     const lineSiteIds = [...new Set(row.lines.map((line) => line.siteId))];
@@ -1091,6 +1082,16 @@ export async function getMovementById(
           `User is not authorized for site ${siteId}`,
         );
       }
+    }
+  }
+
+  const blindFilter = blindLineFilter(await loadBlindScopes(tx, ctx));
+  if (blindFilter) {
+    const hidden = await tx.movementLine.count({
+      where: { companyId: ctx.companyId, movementId: row.id, ...blindFilter },
+    });
+    if (hidden > 0) {
+      throw new LedgerNotFoundError(`Movement ${movementId} not found`);
     }
   }
 

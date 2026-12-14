@@ -8,6 +8,7 @@ import { createLedgerRouter, type LedgerRouterDeps } from "./modules/ledger/rout
 import { createItemsRouter, type ItemsRouterDeps } from "./modules/items/routes.js";
 import { createImportsRouter, type ImportsRouterDeps } from "./modules/loader/routes.js";
 import { createCountsRouter, type CountsRouterDeps,} from "./modules/counts/routers.js";
+import { createTransferRouter, type TransferRouterDeps } from "./modules/transfers/routes.js";
 /** A dependency the health check probes. Resolves when up, rejects when down. */
 export type HealthProbe = () => Promise<unknown>;
 
@@ -34,6 +35,8 @@ export interface AppDeps {
   logRequests?: boolean;
   /** Stock Counts router dependencies. */
   counts?: CountsRouterDeps;
+  /** Transfers and stock requests router dependencies. */
+  transfers?: TransferRouterDeps;
   /**
    * Number of reverse proxies in front of the API (Express "trust proxy"). Render has one,
    * so the login rate limit sees the caller's IP rather than the proxy's. Leave unset when
@@ -114,6 +117,9 @@ export function createApp(deps: AppDeps): Express {
   if (deps.counts) {
   app.use("/api/v1/counts", createCountsRouter(deps.counts));
 }
+  if (deps.transfers) {
+    app.use("/api/v1", createTransferRouter(deps.transfers));
+  }
   if (deps.ledger) {
     app.use("/api/v1", createLedgerRouter(deps.ledger));
   }

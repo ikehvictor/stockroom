@@ -80,3 +80,4 @@ Review and commit both the schema and the generated migration. A Prisma schema
 change alone does not create database tables or row-level security policies;
 include the appropriate tenant RLS policy and grants in the migration before
 deploying these tables to an application database.
+

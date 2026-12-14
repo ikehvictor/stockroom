@@ -2,7 +2,8 @@
 
 **Owner:** Nithiya Sri K (`NithiyaSriK22`)  
 **Module:** Transfer and stock-request workflow  
-**Status:** Transfer code implemented locally; verify router mounting before release
+**Status:** Transfer routes are mounted through `api/src/app.ts`; see
+[`transfers-module-integration.md`](./transfers-module-integration.md) for runtime integration notes.
 
 ---
 
@@ -21,16 +22,31 @@ The transfer module implements BRD requirements R18-R21 and rules 1, 5 and 8:
 
 The implementation is in `api/src/modules/transfers/`:
 
-- `routestransfer.ts` - Express routes.
-- `contrllertransfer.ts` - HTTP handlers.
-- `validatortransfer.ts` - request validation.
-- `servicetransfer.ts` - transfer workflow and business rules.
-- `repositorytransfer.ts` - Prisma and guarded database operations.
-- `ledger-port.ts` - adapter for stock-movement posting.
+- `routes.ts` - Express routes and dependency contract.
+- `controller.ts` - authenticated HTTP handlers.
+- `validator.ts` - request validation.
+- `service.ts` - transfer workflow and business rules.
+- `repository.ts` - Prisma and guarded database operations.
 
-The transfer routes must be mounted with `app.use("/api/v1", createTransferRouter(authenticate))`.
-The current `api/src/app.ts` does not mount this router, so the routes need integration before they are
-available to callers.
+The transfer router is mounted with `app.use("/api/v1", createTransferRouter(deps.transfers))`.
+The runtime dependencies are supplied by `api/src/server.ts`.
+
+### Integration with other modules
+
+- **Authentication:** `routes.ts` invokes the shared auth middleware. `controller.ts` reads the
+  middleware-provided `res.locals.auth`; clients cannot supply the actor or company identity.
+- **Database and tenancy:** `server.ts` passes the restricted application Prisma client. The
+  service uses `withCompany(...)` for company-scoped transactions, and the repository receives
+  that transaction rather than creating another Prisma client.
+- **Item master:** dispatch and stock-request creation read items and allowed unit conversions
+  from the existing item data.
+- **Ledger:** dispatch, receive, and close call the existing `postMovement(...)` service. They
+  do not write stock balances directly; transfer state and ledger entries share a transaction.
+- **Counts and stock readers:** these remain separate modules, but read the same ledger-backed
+  stock. Transfer movements are therefore included in subsequent stock reads and count snapshots.
+- **Live notifications:** `server.ts` supplies an `onStockChanged` callback, but the transfer
+  service does not currently invoke it after posting movements. Transfer operations therefore
+  do not yet publish `stock.changed` events.
 
 ## 2. Transfer Status
 
@@ -149,8 +165,9 @@ The same module implements the R21 stock-request workflow:
 | `GET` | `/api/v1/stock-requests` | List requests |
 | `POST` | `/api/v1/stock-requests/:id/fulfil` | Fulfil a request |
 
-Showroom staff or administrators can create requests from a yard to a showroom. A request is fulfilled
-by a yard supervisor or administrator assigned to the yard.
+Showroom managers or administrators can create requests from a yard to a showroom. A request is
+marked fulfilled by a yard supervisor or administrator assigned to the yard; that endpoint updates
+request status and does not itself dispatch a transfer.
 
 ## 8. Atomic Stock and Ledger Updates
 
@@ -188,10 +205,8 @@ The Prisma models are in `api/prisma/schema.prisma`:
 
 ## 11. Verification Status
 
-The transfer service and repository are present, but dedicated transfer API tests and router mounting
-are not confirmed in the repository. Before release:
-
-1. Mount `createTransferRouter(authenticate)` in `api/src/app.ts`.
-2. Add focused dispatch, receive, close, shortfall and concurrent-receive tests.
-3. Add stock-request workflow tests.
-4. Verify test coverage against BRD R18-R21 and the client clarifications in `decisions.md`.
+The router is now mounted and uses the injected restricted application Prisma client. The
+latest reported API test run had one failing Ledger permission test; its authorization check has
+since been reordered, but the test has not yet been rerun. See
+[`transfers-module-integration.md`](./transfers-module-integration.md) for the status and
+verification commands to rerun.

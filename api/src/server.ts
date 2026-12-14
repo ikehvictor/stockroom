@@ -73,12 +73,17 @@ const app = createApp({
   ledger: {
     prisma: appPrisma,
     authenticate,
-    onStockChanged: (events) => notifyStockChanged(events),
+    onStockChanged: (events: Array<{ companyId: string; itemId: string; siteId: string }>) => notifyStockChanged(events),
   },
    counts: {
     prisma: appPrisma,
     authenticate,
-    onStockChanged: (events) => notifyStockChanged(events),
+    onStockChanged: (events: Array<{ companyId: string; itemId: string; siteId: string }>) => notifyStockChanged(events),
+  },
+    transfers: {
+    prisma: appPrisma,
+    authenticate,
+    onStockChanged: (events: Array<{ companyId: string; itemId: string; siteId: string }>) => notifyStockChanged(events),
   },
 });
 
