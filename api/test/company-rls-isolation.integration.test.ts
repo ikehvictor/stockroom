@@ -213,12 +213,23 @@ describe("Module 4: Dedicated PostgreSQL RLS Tenant Isolation", () => {
        AND p.tablename = c.relname
       WHERE n.nspname = 'public'
         AND c.relkind = 'r'
-        AND c.relname = ANY(${[...TENANT_TABLES]}::text[])
+        AND (
+          c.relname = 'Company'
+          OR EXISTS (
+            SELECT 1 FROM information_schema.columns col
+            WHERE col.table_schema = 'public' AND col.table_name = c.relname AND col.column_name = 'company_id'
+          )
+        )
       GROUP BY c.relname, c.relrowsecurity
       ORDER BY c.relname
     `;
 
-    expect(rlsMetadata.map((row) => row.relname)).toEqual([...TENANT_TABLES].sort());
+    // Every table with a company_id column is checked, so a new table that forgets row-level
+    // security fails here. The fixed list is only the minimum that must be present.
+    expect(rlsMetadata.map((row) => row.relname)).toEqual(expect.arrayContaining([...TENANT_TABLES]));
+    expect(rlsMetadata.map((row) => row.relname)).toEqual(
+      expect.arrayContaining(["purchase_order", "po_line", "receipt", "receipt_line"]),
+    );
     for (const row of rlsMetadata) {
       expect(row.relrowsecurity, `Expected relrowsecurity=true on ${row.relname}`).toBe(true);
       expect(row.policy_count, `Expected at least 1 RLS policy on ${row.relname}`).toBeGreaterThanOrEqual(1);
@@ -266,7 +277,7 @@ describe("Module 4: Dedicated PostgreSQL RLS Tenant Isolation", () => {
     expect(targetedMovements).toEqual([]);
   });
 
-  it("isolates Company A and Company B reads across all company-owned tables in both directions", async () => {
+  it("isolates Company A and Company B reads across the site, stock, item and ledger tables in both directions", async () => {
     const viewA = await withCompany(appPrisma, fixture.companyA.companyId, async (tx) => {
       const companies = await tx.company.findMany();
       const sites = await tx.site.findMany();
