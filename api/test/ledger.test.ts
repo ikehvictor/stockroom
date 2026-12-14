@@ -1,7 +1,7 @@
 import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
 import { createApp, type HealthProbe } from "../src/app.js";
-import { MovementType, SiteKind, UserRole, type Prisma, type PrismaClient } from "../src/generated/prisma/client.js";
+import { MovementType, SiteKind, StockGrade, UserRole, type Prisma, type PrismaClient } from "../src/generated/prisma/client.js";
 import {
   getMovementById,
   getStockOnHand,
@@ -12,6 +12,7 @@ import {
 import {
   LedgerBusyError,
   LedgerForbiddenError,
+  LedgerNotFoundError,
   LedgerValidationError,
   parseExactDecimal,
 } from "../src/modules/ledger/types.js";
@@ -256,12 +257,16 @@ describe("ledger route security and append-only surface", () => {
         findMany: vi.fn(async () => [{ id: "site-1", kind: SiteKind.YARD, active: true }]),
         findUnique: vi.fn(async () => ({ id: "site-1", kind: SiteKind.YARD, active: true })),
       },
+      location: {
+        findMany: vi.fn(async () => []),
+      },
       movement: {
         findUnique: vi.fn(async () => ({
           id: "mov-1",
           lines: [{ siteId: "site-1" }],
         })),
       },
+      $queryRaw: vi.fn(async () => []),
     } as unknown as Prisma.TransactionClient;
 
     const ctxWithoutSites = {
@@ -278,9 +283,10 @@ describe("ledger route security and append-only surface", () => {
       }),
     ).rejects.toBeInstanceOf(LedgerForbiddenError);
 
+    // BRD R2: missing allowedSiteIds still allows company-wide stock reads within ctx.companyId
     await expect(
       getStockOnHand(mockTx, ctxWithoutSites, { productId: "item-1", siteId: "site-1" }),
-    ).rejects.toBeInstanceOf(LedgerForbiddenError);
+    ).resolves.toMatchObject({ companyId: "comp-1", productId: "item-1", available: "0" });
 
     await expect(
       listMovements(mockTx, ctxWithoutSites, { siteId: "site-1" }),
@@ -289,5 +295,250 @@ describe("ledger route security and append-only surface", () => {
     await expect(
       getMovementById(mockTx, ctxWithoutSites, "mov-1"),
     ).rejects.toBeInstanceOf(LedgerForbiddenError);
+  });
+
+  it("rejects foreign, nonexistent, or mismatched siteId and locationId in getStockOnHand for all roles", async () => {
+    const queryRaw = vi.fn(async () => []);
+    const mockTx = {
+      item: {
+        findUnique: vi.fn(async () => ({
+          id: "item-1",
+          code: "ITM-1",
+          name: "Steel",
+          baseUnit: "KG",
+          tracksPieces: false,
+        })),
+      },
+      site: {
+        findUnique: vi.fn(async ({ where }: { where: { id_companyId: { id: string; companyId: string } } }) => {
+          if (where.id_companyId.id === "site-own-yard" && where.id_companyId.companyId === "comp-1") {
+            return { id: "site-own-yard", kind: SiteKind.YARD, active: true };
+          }
+          if (where.id_companyId.id === "site-own-showroom" && where.id_companyId.companyId === "comp-1") {
+            return { id: "site-own-showroom", kind: SiteKind.SHOWROOM, active: true };
+          }
+          return null;
+        }),
+        findMany: vi.fn(async () => []),
+      },
+      location: {
+        findUnique: vi.fn(async ({ where }: { where: { id_companyId: { id: string; companyId: string } } }) => {
+          if (where.id_companyId.id === "loc-own-yard" && where.id_companyId.companyId === "comp-1") {
+            return { id: "loc-own-yard", siteId: "site-own-yard" };
+          }
+          if (where.id_companyId.id === "loc-own-showroom" && where.id_companyId.companyId === "comp-1") {
+            return { id: "loc-own-showroom", siteId: "site-own-showroom" };
+          }
+          return null;
+        }),
+        findMany: vi.fn(async () => []),
+      },
+      $queryRaw: queryRaw,
+    } as unknown as Prisma.TransactionClient;
+
+    const adminCtx = {
+      companyId: "comp-1",
+      userId: "admin-1",
+      role: UserRole.ADMINISTRATOR,
+    };
+    const supervisorCtx = {
+      companyId: "comp-1",
+      userId: "sup-1",
+      role: UserRole.YARD_SUPERVISOR,
+      allowedSiteIds: ["site-own-yard"],
+    };
+
+    // Foreign/nonexistent siteId -> 404 for both ADMIN and non-ADMIN
+    await expect(
+      getStockOnHand(mockTx, adminCtx, { productId: "item-1", siteId: "foreign-site" }),
+    ).rejects.toBeInstanceOf(LedgerNotFoundError);
+    await expect(
+      getStockOnHand(mockTx, supervisorCtx, { productId: "item-1", siteId: "foreign-site" }),
+    ).rejects.toBeInstanceOf(LedgerNotFoundError);
+
+    // Foreign/nonexistent locationId -> 404 for both ADMIN and non-ADMIN (alone and with own siteId)
+    await expect(
+      getStockOnHand(mockTx, adminCtx, { productId: "item-1", locationId: "foreign-loc" }),
+    ).rejects.toBeInstanceOf(LedgerNotFoundError);
+    await expect(
+      getStockOnHand(mockTx, supervisorCtx, { productId: "item-1", locationId: "foreign-loc" }),
+    ).rejects.toBeInstanceOf(LedgerNotFoundError);
+    await expect(
+      getStockOnHand(mockTx, adminCtx, {
+        productId: "item-1",
+        siteId: "site-own-yard",
+        locationId: "foreign-loc",
+      }),
+    ).rejects.toBeInstanceOf(LedgerNotFoundError);
+
+    // Mismatched siteId + locationId in same company -> 404
+    await expect(
+      getStockOnHand(mockTx, adminCtx, {
+        productId: "item-1",
+        siteId: "site-own-yard",
+        locationId: "loc-own-showroom",
+      }),
+    ).rejects.toBeInstanceOf(LedgerNotFoundError);
+
+    // No stock SQL query should have run for any of the rejected 404 requests above
+    expect(queryRaw).not.toHaveBeenCalled();
+
+    // BRD R2: non-admin user (and VIEWER with zero assigned sites) can read unassigned own-company sites/locations
+    const viewerCtx = {
+      companyId: "comp-1",
+      userId: "viewer-1",
+      role: UserRole.VIEWER,
+      allowedSiteIds: [] as string[],
+    };
+
+    await expect(
+      getStockOnHand(mockTx, supervisorCtx, {
+        productId: "item-1",
+        locationId: "loc-own-showroom",
+      }),
+    ).resolves.toMatchObject({ companyId: "comp-1", productId: "item-1", available: "0" });
+    await expect(
+      getStockOnHand(mockTx, viewerCtx, {
+        productId: "item-1",
+        siteId: "site-own-showroom",
+        locationId: "loc-own-showroom",
+      }),
+    ).resolves.toMatchObject({ companyId: "comp-1", productId: "item-1", available: "0" });
+    await expect(
+      getStockOnHand(mockTx, viewerCtx, { productId: "item-1" }),
+    ).resolves.toMatchObject({ companyId: "comp-1", productId: "item-1", available: "0" });
+
+    // Authorized own-company siteId + matching locationId succeeds for both roles
+    await expect(
+      getStockOnHand(mockTx, adminCtx, {
+        productId: "item-1",
+        siteId: "site-own-yard",
+        locationId: "loc-own-yard",
+      }),
+    ).resolves.toMatchObject({ companyId: "comp-1", productId: "item-1", available: "0" });
+    await expect(
+      getStockOnHand(mockTx, supervisorCtx, {
+        productId: "item-1",
+        locationId: "loc-own-yard",
+      }),
+    ).resolves.toMatchObject({ companyId: "comp-1", productId: "item-1", available: "0" });
+  });
+
+  it("enforces assigned-site write permissions on single and mixed-site postMovement calls", async () => {
+    const executeRaw = vi.fn(async () => 1);
+    const queryRaw = vi.fn(async () => [
+      { id: "bal-yard", qty: "0", pieces: 0, tracks_pieces: false, version: 0 },
+    ]);
+    const movementCreate = vi.fn(async ({ data }: { data: Record<string, unknown> }) => ({
+      id: "mov-yard-1",
+      seq: 1n,
+      companyId: String(data.companyId),
+      type: data.type as MovementType,
+      reference: (data.reference as string | null) ?? null,
+      idempotencyKey: (data.idempotencyKey as string | null) ?? null,
+      reasonCode: (data.reasonCode as string | null) ?? null,
+      note: (data.note as string | null) ?? null,
+      userId: String(data.userId),
+      approvedBy: (data.approvedBy as string | null) ?? null,
+      createdAt: new Date("2026-12-14T10:00:00.000Z"),
+      reversesId: (data.reversesId as string | null) ?? null,
+    }));
+    const movementLineCreateManyAndReturn = vi.fn(
+      async ({ data }: { data: Array<Record<string, unknown>> }) =>
+        data.map((line, index) => ({
+          id: `line-${index + 1}`,
+          companyId: String(line.companyId),
+          movementId: String(line.movementId),
+          itemId: String(line.itemId),
+          siteId: String(line.siteId),
+          locationId: String(line.locationId),
+          grade: StockGrade.GOOD,
+          lengthMm: 0,
+          qty: String(line.qty),
+          pieces: null,
+          unitCost: null,
+        })),
+    );
+    const stockBalanceUpdate = vi.fn(async () => ({ id: "bal-yard" }));
+
+    const mockTx = {
+      appUser: {
+        findUnique: vi.fn(async () => ({ id: "sup-1", active: true })),
+      },
+      item: {
+        findMany: vi.fn(async () => [{ id: "item-1", tracksPieces: false, active: true }]),
+      },
+      site: {
+        findMany: vi.fn(async ({ where }: { where: { id: { in: string[] } } }) => {
+          const allSites = [
+            { id: "site-own-yard", kind: SiteKind.YARD, active: true },
+            { id: "site-own-showroom", kind: SiteKind.SHOWROOM, active: true },
+          ];
+          return allSites.filter((s) => where.id.in.includes(s.id));
+        }),
+      },
+      location: {
+        findMany: vi.fn(async () => [{ id: "loc-own-yard", siteId: "site-own-yard" }]),
+      },
+      $executeRaw: executeRaw,
+      $queryRaw: queryRaw,
+      movement: {
+        create: movementCreate,
+      },
+      movementLine: {
+        createManyAndReturn: movementLineCreateManyAndReturn,
+      },
+      stockBalance: {
+        update: stockBalanceUpdate,
+      },
+    } as unknown as Prisma.TransactionClient;
+
+    const yardSupervisorCtx = {
+      companyId: "comp-1",
+      userId: "sup-1",
+      role: UserRole.YARD_SUPERVISOR,
+      allowedSiteIds: ["site-own-yard"],
+    };
+
+    // Unassigned site -> LedgerForbiddenError with no DB writes/locks
+    await expect(
+      postMovement(mockTx, yardSupervisorCtx, {
+        type: MovementType.RECEIPT,
+        lines: [{ itemId: "item-1", siteId: "site-own-showroom", qty: "10" }],
+      }),
+    ).rejects.toBeInstanceOf(LedgerForbiddenError);
+
+    // Mixed-site multi-line movement (assigned + unassigned) -> LedgerForbiddenError with zero writes/locks
+    await expect(
+      postMovement(mockTx, yardSupervisorCtx, {
+        type: MovementType.RECEIPT,
+        lines: [
+          { itemId: "item-1", siteId: "site-own-yard", qty: "10" },
+          { itemId: "item-1", siteId: "site-own-showroom", qty: "5" },
+        ],
+      }),
+    ).rejects.toBeInstanceOf(LedgerForbiddenError);
+
+    expect(executeRaw).not.toHaveBeenCalled();
+    expect(queryRaw).not.toHaveBeenCalled();
+    expect(movementCreate).not.toHaveBeenCalled();
+    expect(movementLineCreateManyAndReturn).not.toHaveBeenCalled();
+    expect(stockBalanceUpdate).not.toHaveBeenCalled();
+
+    // Assigned site succeeds and persists ledger & balance update
+    const posted = await postMovement(mockTx, yardSupervisorCtx, {
+      type: MovementType.RECEIPT,
+      lines: [{ itemId: "item-1", siteId: "site-own-yard", qty: "10" }],
+    });
+
+    expect(posted.replayed).toBe(false);
+    expect(posted.movement.lines[0]).toMatchObject({
+      siteId: "site-own-yard",
+      locationId: "loc-own-yard",
+      qty: "10",
+    });
+    expect(movementCreate).toHaveBeenCalledTimes(1);
+    expect(movementLineCreateManyAndReturn).toHaveBeenCalledTimes(1);
+    expect(stockBalanceUpdate).toHaveBeenCalledTimes(1);
   });
 });
