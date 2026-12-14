@@ -76,6 +76,10 @@ model Company {
   movements      Movement[]
   movementLines  MovementLine[]
   stockBalances  StockBalance[]
+  purchaseOrders PurchaseOrder[]
+  poLines        PoLine[]
+  receipts       Receipt[]
+  receiptLines   ReceiptLine[]
 }
 
 // ---------------------------------------------------------------------------
@@ -92,14 +96,15 @@ model Site {
   hasWeighbridge Boolean  @default(false) @map("has_weighbridge")
   active         Boolean  @default(true)
 
-  company       Company        @relation(fields: [companyId], references: [id])
-  transfersFrom Transfer[]     @relation("TransferFrom")
-  transfersTo   Transfer[]     @relation("TransferTo")
-  locations     Location[]
-  userSites     UserSite[]
-  Count         Count[]
-  movementLines MovementLine[]
-  stockBalances StockBalance[]
+  company        Company         @relation(fields: [companyId], references: [id])
+  transfersFrom  Transfer[]      @relation("TransferFrom")
+  transfersTo    Transfer[]      @relation("TransferTo")
+  locations      Location[]
+  userSites      UserSite[]
+  Count          Count[]
+  movementLines  MovementLine[]
+  stockBalances  StockBalance[]
+  purchaseOrders PurchaseOrder[]
 
   @@unique([id, companyId])
   @@unique([companyId, code])
@@ -138,13 +143,15 @@ model AppUser {
   role         UserRole
   active       Boolean  @default(true)
 
-  company           Company    @relation(fields: [companyId], references: [id])
+  company           Company         @relation(fields: [companyId], references: [id])
   sites             UserSite[]
-  countsCounted     Count[]    @relation("CountCounter")
-  countsApproved    Count[]    @relation("CountApprover")
+  countsCounted     Count[]         @relation("CountCounter")
+  countsApproved    Count[]         @relation("CountApprover")
   loadedTransfers   Transfer[]
-  movements         Movement[] @relation("MovementActor")
-  approvedMovements Movement[] @relation("MovementApprover")
+  movements         Movement[]      @relation("MovementActor")
+  approvedMovements Movement[]      @relation("MovementApprover")
+  purchaseOrders    PurchaseOrder[]
+  receipts          Receipt[]
 
   @@unique([id, companyId])
   @@index([companyId])
@@ -205,7 +212,8 @@ model Supplier {
   companyId String @map("company_id")
   name      String
 
-  company Company @relation(fields: [companyId], references: [id])
+  company        Company         @relation(fields: [companyId], references: [id])
+  purchaseOrders PurchaseOrder[]
 
   @@unique([id, companyId])
   @@unique([companyId, name])
@@ -252,6 +260,7 @@ model Item {
   CountLines    CountLine[]
   movementLines MovementLine[]
   stockBalances StockBalance[]
+  poLines       PoLine[]
 
   @@unique([id, companyId])
   @@unique([companyId, code])
@@ -451,6 +460,7 @@ model Movement {
   reverses   Movement?      @relation("MovementReversal", fields: [reversesId, companyId], references: [id, companyId])
   reversedBy Movement?      @relation("MovementReversal")
   lines      MovementLine[]
+  receipt    Receipt?
 
   @@unique([id, companyId])
   @@unique([companyId, idempotencyKey])
@@ -512,4 +522,107 @@ model StockBalance {
   @@unique([companyId, itemId, siteId, locationId, grade, lengthMm])
   @@index([companyId, itemId, siteId])
   @@map("stock_balance")
+}
+
+// ---------------------------------------------------------------------------
+// Receiving (design.md section 4, R14 to R17, acceptance 5)
+// ---------------------------------------------------------------------------
+
+enum PurchaseOrderStatus {
+  OPEN
+  CLOSED
+}
+
+/// A purchase order for one receiving site. It closes itself once every line is fully received.
+model PurchaseOrder {
+  id         String              @id @default(uuid())
+  companyId  String              @map("company_id")
+  number     String
+  supplierId String              @map("supplier_id")
+  siteId     String              @map("site_id")
+  status     PurchaseOrderStatus @default(OPEN)
+  createdBy  String              @map("created_by")
+  createdAt  DateTime            @default(now()) @map("created_at")
+
+  company  Company   @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  supplier Supplier  @relation(fields: [supplierId, companyId], references: [id, companyId], onDelete: Restrict)
+  site     Site      @relation(fields: [siteId, companyId], references: [id, companyId], onDelete: Restrict)
+  creator  AppUser   @relation(fields: [createdBy, companyId], references: [id, companyId], onDelete: Restrict)
+  lines    PoLine[]
+  receipts Receipt[]
+
+  @@unique([id, companyId])
+  @@unique([companyId, number])
+  @@index([companyId, status])
+  @@map("purchase_order")
+}
+
+/// One item on a purchase order, in the item's base unit. received_qty only grows, and the
+/// database refuses any value above ordered_qty (CHECK in the migration), so an over-receipt
+/// can never be saved, even by two receipts at the same moment.
+model PoLine {
+  id          String   @id @default(uuid())
+  companyId   String   @map("company_id")
+  poId        String   @map("po_id")
+  itemId      String   @map("item_id")
+  orderedQty  Decimal  @map("ordered_qty") @db.Decimal(18, 3)
+  receivedQty Decimal  @default(0) @map("received_qty") @db.Decimal(18, 3)
+  unitCost    Decimal? @map("unit_cost") @db.Decimal(14, 4)
+
+  company       Company       @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  purchaseOrder PurchaseOrder @relation(fields: [poId, companyId], references: [id, companyId], onDelete: Restrict)
+  item          Item          @relation(fields: [itemId, companyId], references: [id, companyId], onDelete: Restrict)
+  receiptLines  ReceiptLine[]
+
+  @@unique([id, companyId])
+  @@unique([poId, itemId])
+  @@index([companyId, poId])
+  @@map("po_line")
+}
+
+/// One delivery received against a purchase order. It posts exactly one RECEIPT movement.
+/// Weighbridge weights are optional; when net and invoice weight differ by more than 0.5%,
+/// weight_flag is set for the Purchase team (rule 8).
+model Receipt {
+  id         String   @id @default(uuid())
+  companyId  String   @map("company_id")
+  poId       String   @map("po_id")
+  movementId String   @unique @map("movement_id")
+  slipNo     String?  @map("slip_no")
+  grossKg    Decimal? @map("gross_kg") @db.Decimal(14, 3)
+  tareKg     Decimal? @map("tare_kg") @db.Decimal(14, 3)
+  netKg      Decimal? @map("net_kg") @db.Decimal(14, 3)
+  invoiceKg  Decimal? @map("invoice_kg") @db.Decimal(14, 3)
+  weightFlag Boolean  @default(false) @map("weight_flag")
+  createdBy  String   @map("created_by")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  company       Company       @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  purchaseOrder PurchaseOrder @relation(fields: [poId, companyId], references: [id, companyId], onDelete: Restrict)
+  movement      Movement      @relation(fields: [movementId, companyId], references: [id, companyId], onDelete: Restrict)
+  creator       AppUser       @relation(fields: [createdBy, companyId], references: [id, companyId], onDelete: Restrict)
+  lines         ReceiptLine[]
+
+  @@unique([id, companyId])
+  @@unique([movementId, companyId])
+  @@index([companyId, poId])
+  @@map("receipt")
+}
+
+/// How much of one purchase order line a receipt took in.
+model ReceiptLine {
+  id        String  @id @default(uuid())
+  companyId String  @map("company_id")
+  receiptId String  @map("receipt_id")
+  poLineId  String  @map("po_line_id")
+  qty       Decimal @db.Decimal(18, 3)
+  pieces    Int?
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  receipt Receipt @relation(fields: [receiptId, companyId], references: [id, companyId], onDelete: Restrict)
+  poLine  PoLine  @relation(fields: [poLineId, companyId], references: [id, companyId], onDelete: Restrict)
+
+  @@unique([receiptId, poLineId])
+  @@index([companyId, poLineId])
+  @@map("receipt_line")
 }
