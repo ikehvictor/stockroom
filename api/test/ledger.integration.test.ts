@@ -683,19 +683,19 @@ describe("Module 3 – Stage 6 Authenticated Ledger & RLS Integration (PostgreSQ
         ],
       });
 
-    // Showroom-only user sees ONLY showroomSiteId (12 GOOD); unassigned yardSiteId (130 GOOD, 15 SECONDS, 8 SCRAP) excluded.
-    const showroomScopedStock = await request(app)
+    // BRD R2: Showroom-only user views stock across ALL company sites (yard + showroom combined: GOOD=142, SECONDS=15, SCRAP=8).
+    const showroomCompanyStock = await request(app)
       .get(`/api/v1/stock?productId=${tenantA.itemAId}`)
       .set("Authorization", `Bearer ${tokens.aShowroom}`);
-    expect(showroomScopedStock.status).toBe(200);
-    expect(showroomScopedStock.body.available).toBe("12");
-    expect(showroomScopedStock.body.seconds).toBe("0");
-    expect(showroomScopedStock.body.scrap).toBe("0");
-    expect(showroomScopedStock.body.bySite.map((s: { siteId: string }) => s.siteId)).toEqual([
-      tenantA.showroomSiteId,
-    ]);
+    expect(showroomCompanyStock.status).toBe(200);
+    expect(showroomCompanyStock.body.available).toBe("142");
+    expect(showroomCompanyStock.body.seconds).toBe("15");
+    expect(showroomCompanyStock.body.scrap).toBe("8");
+    expect((showroomCompanyStock.body.bySite as Array<{ siteId: string }>).map((s) => s.siteId).sort()).toEqual(
+      [tenantA.yardSiteId, tenantA.showroomSiteId].sort(),
+    );
 
-    // Multi-site user (assigned BOTH yardSiteId + showroomSiteId) sees combined GOOD=142, SECONDS=15, SCRAP=8.
+    // Multi-site user (assigned BOTH yardSiteId + showroomSiteId) sees the same combined GOOD=142, SECONDS=15, SCRAP=8.
     const multiStock = await request(app)
       .get(`/api/v1/stock?productId=${tenantA.itemAId}`)
       .set("Authorization", `Bearer ${tokens.aMulti}`);
@@ -704,24 +704,41 @@ describe("Module 3 – Stage 6 Authenticated Ledger & RLS Integration (PostgreSQ
     expect(multiStock.body.seconds).toBe("15");
     expect(multiStock.body.scrap).toBe("8");
 
-    // Viewer with zero UserSite rows sees empty stock and is blocked from querying physical sites.
+    // BRD R2: VIEWER with zero UserSite rows can view company stock both unfiltered and filtered to any company site.
     const noSiteStock = await request(app)
       .get(`/api/v1/stock?productId=${tenantA.itemAId}`)
       .set("Authorization", `Bearer ${tokens.aNoSite}`);
     expect(noSiteStock.status).toBe(200);
-    expect(noSiteStock.body.available).toBe("0");
-    expect(noSiteStock.body.bySite).toEqual([]);
+    expect(noSiteStock.body.available).toBe("142");
+    expect((noSiteStock.body.bySite as Array<{ siteId: string }>).map((s) => s.siteId).sort()).toEqual(
+      [tenantA.yardSiteId, tenantA.showroomSiteId].sort(),
+    );
 
     const noSiteExplicit = await request(app)
       .get(`/api/v1/stock?productId=${tenantA.itemAId}&siteId=${tenantA.yardSiteId}`)
       .set("Authorization", `Bearer ${tokens.aNoSite}`);
-    expect(noSiteExplicit.status).toBe(403);
+    expect(noSiteExplicit.status).toBe(200);
+    expect(noSiteExplicit.body.available).toBe("130");
+    expect(noSiteExplicit.body.seconds).toBe("15");
+    expect(noSiteExplicit.body.scrap).toBe("8");
 
-    // Showroom user cannot read, list, create, or reverse movements at unassigned yardSiteId.
-    const yardStockDenied = await request(app)
+    // BRD R2: Showroom user can READ yard stock (via siteId or locationId) even without yard UserSite access,
+    // but CANNOT write/list/reverse movements at unassigned yardSiteId (403).
+    const yardStockVisible = await request(app)
       .get(`/api/v1/stock?productId=${tenantA.itemAId}&siteId=${tenantA.yardSiteId}`)
       .set("Authorization", `Bearer ${tokens.aShowroom}`);
-    expect(yardStockDenied.status).toBe(403);
+    expect(yardStockVisible.status).toBe(200);
+    expect(yardStockVisible.body.available).toBe("130");
+    expect(yardStockVisible.body.seconds).toBe("15");
+    expect(yardStockVisible.body.scrap).toBe("8");
+
+    const yardLocationId = (yardStockVisible.body.buckets as Array<{ locationId: string }>)[0]?.locationId;
+    expect(yardLocationId).toBeDefined();
+    const yardLocationVisible = await request(app)
+      .get(`/api/v1/stock?productId=${tenantA.itemAId}&locationId=${yardLocationId}`)
+      .set("Authorization", `Bearer ${tokens.aShowroom}`);
+    expect(yardLocationVisible.status).toBe(200);
+    expect(yardLocationVisible.body.available).toBe("130");
 
     const yardPostDenied = await request(app)
       .post("/api/v1/movements")

@@ -257,12 +257,16 @@ describe("ledger route security and append-only surface", () => {
         findMany: vi.fn(async () => [{ id: "site-1", kind: SiteKind.YARD, active: true }]),
         findUnique: vi.fn(async () => ({ id: "site-1", kind: SiteKind.YARD, active: true })),
       },
+      location: {
+        findMany: vi.fn(async () => []),
+      },
       movement: {
         findUnique: vi.fn(async () => ({
           id: "mov-1",
           lines: [{ siteId: "site-1" }],
         })),
       },
+      $queryRaw: vi.fn(async () => []),
     } as unknown as Prisma.TransactionClient;
 
     const ctxWithoutSites = {
@@ -279,9 +283,10 @@ describe("ledger route security and append-only surface", () => {
       }),
     ).rejects.toBeInstanceOf(LedgerForbiddenError);
 
+    // BRD R2: missing allowedSiteIds still allows company-wide stock reads within ctx.companyId
     await expect(
       getStockOnHand(mockTx, ctxWithoutSites, { productId: "item-1", siteId: "site-1" }),
-    ).rejects.toBeInstanceOf(LedgerForbiddenError);
+    ).resolves.toMatchObject({ companyId: "comp-1", productId: "item-1", available: "0" });
 
     await expect(
       listMovements(mockTx, ctxWithoutSites, { siteId: "site-1" }),
@@ -375,16 +380,33 @@ describe("ledger route security and append-only surface", () => {
       }),
     ).rejects.toBeInstanceOf(LedgerNotFoundError);
 
-    // Non-admin querying locationId belonging to an unauthorized own-company site -> 403
+    // No stock SQL query should have run for any of the rejected 404 requests above
+    expect(queryRaw).not.toHaveBeenCalled();
+
+    // BRD R2: non-admin user (and VIEWER with zero assigned sites) can read unassigned own-company sites/locations
+    const viewerCtx = {
+      companyId: "comp-1",
+      userId: "viewer-1",
+      role: UserRole.VIEWER,
+      allowedSiteIds: [] as string[],
+    };
+
     await expect(
       getStockOnHand(mockTx, supervisorCtx, {
         productId: "item-1",
         locationId: "loc-own-showroom",
       }),
-    ).rejects.toBeInstanceOf(LedgerForbiddenError);
-
-    // No stock SQL query should have run for any of the rejected requests above
-    expect(queryRaw).not.toHaveBeenCalled();
+    ).resolves.toMatchObject({ companyId: "comp-1", productId: "item-1", available: "0" });
+    await expect(
+      getStockOnHand(mockTx, viewerCtx, {
+        productId: "item-1",
+        siteId: "site-own-showroom",
+        locationId: "loc-own-showroom",
+      }),
+    ).resolves.toMatchObject({ companyId: "comp-1", productId: "item-1", available: "0" });
+    await expect(
+      getStockOnHand(mockTx, viewerCtx, { productId: "item-1" }),
+    ).resolves.toMatchObject({ companyId: "comp-1", productId: "item-1", available: "0" });
 
     // Authorized own-company siteId + matching locationId succeeds for both roles
     await expect(

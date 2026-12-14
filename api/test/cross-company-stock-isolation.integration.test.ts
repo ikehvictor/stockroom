@@ -197,12 +197,34 @@ describe("Module 3 – Cross-Company Stock Isolation (BRD R3 & Annexure A.2, Pos
         .set("Authorization", `Bearer ${tokenBAdmin}`),
     ];
 
-    // Non-admin querying own product with only an unauthorized own-company site's locationId -> 403
-    const unauthorizedOwnLocation = await request(app)
+    // BRD R2: Showroom staff can view own-company stock at an unassigned yard site/location (200),
+    // while still being blocked (403) from writing movements at that unassigned site.
+    const ownCompanyShowroomReadsYardLocation = await request(app)
       .get(`/api/v1/stock?productId=${companyB.items.primaryItemId}&locationId=${companyB.sites.yard.mainLocationId}`)
       .set("Authorization", `Bearer ${tokenBShowroom}`);
-    expect(unauthorizedOwnLocation.status).toBe(403);
-    expect(unauthorizedOwnLocation.body["error"]).toBe("site_not_authorized");
+    expect(ownCompanyShowroomReadsYardLocation.status).toBe(200);
+    expect(ownCompanyShowroomReadsYardLocation.body).toMatchObject({
+      companyId: companyB.companyId,
+      productId: companyB.items.primaryItemId,
+      available: "40",
+      buckets: [
+        {
+          siteId: companyB.sites.yard.id,
+          locationId: companyB.sites.yard.mainLocationId,
+          qty: "40",
+        },
+      ],
+    });
+
+    const ownCompanyShowroomWriteDenied = await request(app)
+      .post("/api/v1/movements")
+      .set("Authorization", `Bearer ${tokenBShowroom}`)
+      .send({
+        type: MovementType.ISSUE,
+        lines: [{ itemId: companyB.items.primaryItemId, siteId: companyB.sites.yard.id, qty: "-1" }],
+      });
+    expect(ownCompanyShowroomWriteDenied.status).toBe(403);
+    expect(ownCompanyShowroomWriteDenied.body["error"]).toBe("site_not_authorized");
 
     for (const reqPromise of crossReads) {
       const res = await reqPromise;
@@ -349,6 +371,20 @@ describe("Module 3 – Cross-Company Stock Isolation (BRD R3 & Annexure A.2, Pos
           qty: "40",
         },
       ],
+    });
+
+    // BRD R2: Yard supervisor can also view unassigned own-company showroom stock (and site/location filters).
+    const ownStockBYardReadsShowroom = await request(app)
+      .get(
+        `/api/v1/stock?productId=${companyB.items.primaryItemId}&siteId=${companyB.sites.showroom.id}&locationId=${companyB.sites.showroom.mainLocationId}`,
+      )
+      .set("Authorization", `Bearer ${tokenBYard}`);
+    expect(ownStockBYardReadsShowroom.status).toBe(200);
+    expect(ownStockBYardReadsShowroom.body).toMatchObject({
+      companyId: companyB.companyId,
+      productId: companyB.items.primaryItemId,
+      available: "0",
+      buckets: [],
     });
 
     // 8. Verify PostgreSQL RLS directly through restricted stockroom_app connection
