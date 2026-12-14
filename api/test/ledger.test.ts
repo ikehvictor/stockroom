@@ -12,6 +12,7 @@ import {
 import {
   LedgerBusyError,
   LedgerForbiddenError,
+  LedgerNotFoundError,
   LedgerValidationError,
   parseExactDecimal,
 } from "../src/modules/ledger/types.js";
@@ -289,5 +290,115 @@ describe("ledger route security and append-only surface", () => {
     await expect(
       getMovementById(mockTx, ctxWithoutSites, "mov-1"),
     ).rejects.toBeInstanceOf(LedgerForbiddenError);
+  });
+
+  it("rejects foreign, nonexistent, or mismatched siteId and locationId in getStockOnHand for all roles", async () => {
+    const queryRaw = vi.fn(async () => []);
+    const mockTx = {
+      item: {
+        findUnique: vi.fn(async () => ({
+          id: "item-1",
+          code: "ITM-1",
+          name: "Steel",
+          baseUnit: "KG",
+          tracksPieces: false,
+        })),
+      },
+      site: {
+        findUnique: vi.fn(async ({ where }: { where: { id_companyId: { id: string; companyId: string } } }) => {
+          if (where.id_companyId.id === "site-own-yard" && where.id_companyId.companyId === "comp-1") {
+            return { id: "site-own-yard", kind: SiteKind.YARD, active: true };
+          }
+          if (where.id_companyId.id === "site-own-showroom" && where.id_companyId.companyId === "comp-1") {
+            return { id: "site-own-showroom", kind: SiteKind.SHOWROOM, active: true };
+          }
+          return null;
+        }),
+        findMany: vi.fn(async () => []),
+      },
+      location: {
+        findUnique: vi.fn(async ({ where }: { where: { id_companyId: { id: string; companyId: string } } }) => {
+          if (where.id_companyId.id === "loc-own-yard" && where.id_companyId.companyId === "comp-1") {
+            return { id: "loc-own-yard", siteId: "site-own-yard" };
+          }
+          if (where.id_companyId.id === "loc-own-showroom" && where.id_companyId.companyId === "comp-1") {
+            return { id: "loc-own-showroom", siteId: "site-own-showroom" };
+          }
+          return null;
+        }),
+        findMany: vi.fn(async () => []),
+      },
+      $queryRaw: queryRaw,
+    } as unknown as Prisma.TransactionClient;
+
+    const adminCtx = {
+      companyId: "comp-1",
+      userId: "admin-1",
+      role: UserRole.ADMINISTRATOR,
+    };
+    const supervisorCtx = {
+      companyId: "comp-1",
+      userId: "sup-1",
+      role: UserRole.YARD_SUPERVISOR,
+      allowedSiteIds: ["site-own-yard"],
+    };
+
+    // Foreign/nonexistent siteId -> 404 for both ADMIN and non-ADMIN
+    await expect(
+      getStockOnHand(mockTx, adminCtx, { productId: "item-1", siteId: "foreign-site" }),
+    ).rejects.toBeInstanceOf(LedgerNotFoundError);
+    await expect(
+      getStockOnHand(mockTx, supervisorCtx, { productId: "item-1", siteId: "foreign-site" }),
+    ).rejects.toBeInstanceOf(LedgerNotFoundError);
+
+    // Foreign/nonexistent locationId -> 404 for both ADMIN and non-ADMIN (alone and with own siteId)
+    await expect(
+      getStockOnHand(mockTx, adminCtx, { productId: "item-1", locationId: "foreign-loc" }),
+    ).rejects.toBeInstanceOf(LedgerNotFoundError);
+    await expect(
+      getStockOnHand(mockTx, supervisorCtx, { productId: "item-1", locationId: "foreign-loc" }),
+    ).rejects.toBeInstanceOf(LedgerNotFoundError);
+    await expect(
+      getStockOnHand(mockTx, adminCtx, {
+        productId: "item-1",
+        siteId: "site-own-yard",
+        locationId: "foreign-loc",
+      }),
+    ).rejects.toBeInstanceOf(LedgerNotFoundError);
+
+    // Mismatched siteId + locationId in same company -> 404
+    await expect(
+      getStockOnHand(mockTx, adminCtx, {
+        productId: "item-1",
+        siteId: "site-own-yard",
+        locationId: "loc-own-showroom",
+      }),
+    ).rejects.toBeInstanceOf(LedgerNotFoundError);
+
+    // Non-admin querying locationId belonging to an unauthorized own-company site -> 403
+    await expect(
+      getStockOnHand(mockTx, supervisorCtx, {
+        productId: "item-1",
+        locationId: "loc-own-showroom",
+      }),
+    ).rejects.toBeInstanceOf(LedgerForbiddenError);
+
+    // No stock SQL query should have run for any of the rejected requests above
+    expect(queryRaw).not.toHaveBeenCalled();
+
+    // Authorized own-company siteId + matching locationId succeeds for both roles
+    await expect(
+      getStockOnHand(mockTx, adminCtx, {
+        productId: "item-1",
+        siteId: "site-own-yard",
+        locationId: "loc-own-yard",
+      }),
+    ).resolves.toMatchObject({ companyId: "comp-1", productId: "item-1", available: "0" });
+    await expect(
+      getStockOnHand(mockTx, supervisorCtx, {
+        productId: "item-1",
+        locationId: "loc-own-yard",
+      }),
+    ).resolves.toMatchObject({ companyId: "comp-1", productId: "item-1", available: "0" });
   });
 });

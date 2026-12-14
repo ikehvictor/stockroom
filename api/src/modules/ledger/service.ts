@@ -739,24 +739,54 @@ export async function getStockOnHand(
     throw new LedgerNotFoundError(`Item ${query.productId} not found`);
   }
 
+  let targetSite: { id: string; kind: SiteKind; active: boolean } | null = null;
+  if (query.siteId) {
+    targetSite = await tx.site.findUnique({
+      where: { id_companyId: { id: query.siteId, companyId: ctx.companyId } },
+      select: { id: true, kind: true, active: true },
+    });
+    if (!targetSite) {
+      throw new LedgerNotFoundError(`Site ${query.siteId} not found`);
+    }
+  }
+
+  let targetLocation: { id: string; siteId: string } | null = null;
+  if (query.locationId) {
+    targetLocation = await tx.location.findUnique({
+      where: { id_companyId: { id: query.locationId, companyId: ctx.companyId } },
+      select: { id: true, siteId: true },
+    });
+    if (!targetLocation) {
+      throw new LedgerNotFoundError(`Location ${query.locationId} not found`);
+    }
+    if (query.siteId && targetLocation.siteId !== query.siteId) {
+      throw new LedgerNotFoundError(`Location ${query.locationId} not found at site ${query.siteId}`);
+    }
+  }
+
   let readableSiteIds: string[] | null = null;
   if (ctx.role !== UserRole.ADMINISTRATOR) {
     const allowedSites = new Set(ctx.allowedSiteIds ?? []);
-    if (query.siteId) {
-      const targetSite = await tx.site.findUnique({
-        where: { id_companyId: { id: query.siteId, companyId: ctx.companyId } },
-        select: { id: true, kind: true, active: true },
-      });
-      if (!targetSite) {
-        throw new LedgerNotFoundError(`Site ${query.siteId} not found`);
-      }
+    if (targetSite) {
       if (!isSiteAuthorizedForActor(ctx, targetSite, allowedSites)) {
         throw new LedgerForbiddenError(
           "site_not_authorized",
-          `User is not authorized for site ${query.siteId}`,
+          `User is not authorized for site ${targetSite.id}`,
         );
       }
       readableSiteIds = [targetSite.id];
+    } else if (targetLocation) {
+      const locationSite = await tx.site.findUnique({
+        where: { id_companyId: { id: targetLocation.siteId, companyId: ctx.companyId } },
+        select: { id: true, kind: true, active: true },
+      });
+      if (!locationSite || !isSiteAuthorizedForActor(ctx, locationSite, allowedSites)) {
+        throw new LedgerForbiddenError(
+          "site_not_authorized",
+          `User is not authorized for site ${targetLocation.siteId}`,
+        );
+      }
+      readableSiteIds = [locationSite.id];
     } else {
       readableSiteIds = await getReadableSiteIds(tx, ctx);
     }
