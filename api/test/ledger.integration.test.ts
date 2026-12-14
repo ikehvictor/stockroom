@@ -274,6 +274,10 @@ function makeTestApp(customAppPrisma: PrismaClient | null = appPrisma) {
       appPrisma: customAppPrisma,
       redis,
       jwtOptions: { secret: TEST_JWT_SECRET, expiresIn: "8h" },
+      rateLimitConfig: {
+        // Isolate from parallel integration suites hitting POST /auth/login from localhost IP.
+        perIp: { windowMs: 60_000, maxAttempts: 1000 },
+      },
     },
     ledger: {
       prisma: customAppPrisma,
