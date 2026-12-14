@@ -16,7 +16,7 @@ The runtime connection is in `api/src/modules/counts/routers.ts` and `api/src/se
 
 ## End-to-end flow
 
-1. **Create (`OPEN`)** — `POST /api/v1/counts` creates a count for the authenticated user's company and assigned site. A `LOCATION` count requires `locationId`; a `CATEGORY` count requires `categoryId`. The service verifies the target belongs to the company (and location belongs to the selected site). The server supplies the counter identity and initial status.
+1. **Create (`OPEN`)** — `POST /api/v1/counts` creates a count for the authenticated user's company. Administrators, yard supervisors, showroom managers, and showroom staff can open counts; Purchase and Viewer roles cannot. Non-administrators must be assigned to the selected site; administrators do not need a site assignment. A `LOCATION` count requires `locationId`; a `CATEGORY` count requires `categoryId`. The service verifies the target belongs to the company (and location belongs to the selected site). The server supplies the counter identity and initial status.
 2. **Enter physical lines** — `POST /api/v1/counts/:countId/lines` accepts counted quantities and optional piece counts. It validates active items and locations, site membership, tracked-piece rules, line uniqueness, and count status.
 3. **Snapshot expected stock** — For each item, the service calls `getStockOnHand` inside the same company-scoped transaction. It selects the matching site/location/grade/length bucket; if no bucket exists, expected quantity and pieces are zero. The server stores `expectedQty`, `expectedPieces`, and `countedAt`. Clients cannot submit expected values.
 4. **Submit (`SUBMITTED`)** — `POST /api/v1/counts/:countId/submit` requires at least one complete line and returns only the count header.

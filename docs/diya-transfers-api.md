@@ -42,11 +42,20 @@ The runtime dependencies are supplied by `api/src/server.ts`.
   from the existing item data.
 - **Ledger:** dispatch, receive, and close call the existing `postMovement(...)` service. They
   do not write stock balances directly; transfer state and ledger entries share a transaction.
-- **Counts and stock readers:** these remain separate modules, but read the same ledger-backed
-  stock. Transfer movements are therefore included in subsequent stock reads and count snapshots.
+- **Counts and stock readers:** these remain separate modules but use the same Ledger. A transfer
+  completed before a count line is recorded is included in its expected balance. Transfers remain
+  allowed during open counts, and count approval posts only the saved `countedQty - expectedQty`
+  variance, preserving subsequent ledger movements without rewriting the count snapshot. Transfer
+  read endpoints suppress records that overlap the caller's active blind count; dispatch and
+  receipt remain available.
 - **Live notifications:** `server.ts` supplies an `onStockChanged` callback, but the transfer
-  service does not currently invoke it after posting movements. Transfer operations therefore
-  do not yet publish `stock.changed` events.
+  service publishes Ledger change events after dispatch, receive, and shortfall-close
+  transactions commit. Callback failures are logged and do not roll back stock changes.
+- **Dispatch retries:** callers can send `Idempotency-Key`; the service stores it with a hash of
+  the request. Retrying with the same key and payload returns the original transfer. Reusing the
+  key with a different payload returns `409`.
+- **Showroom in-transit visibility:** showroom managers and staff see only `GOOD` grade in
+  `/transfers/in-transit`; yard and administrator roles can see all grades.
 
 ## 2. Transfer Status
 
@@ -63,8 +72,10 @@ Only `IN_TRANSIT` transfers can be received. Only `SHORT_OPEN` transfers can be 
 
 `POST /api/v1/transfers`
 
-The dispatching role must be `YARD_SUPERVISOR` or `ADMINISTRATOR`. The actor must be assigned to the
-source site.
+The dispatching role must be `YARD_SUPERVISOR`, `SHOWROOM_MANAGER`, or `ADMINISTRATOR`.
+Non-administrators must be assigned to the source site; administrators do not require a site
+assignment. Showroom managers can dispatch godown items from their assigned showroom, while the
+existing yard-only rule for steel and cement still applies.
 
 The request contains:
 
@@ -76,11 +87,15 @@ The request contains:
 - optional `weightOutKg`
 - `lines[]`, each containing `itemId`, `unit`, `qty`, optional `pieces`, `grade`, `lengthMm` and `locationId`
 
+Dispatch clients may include an `Idempotency-Key` header and should reuse it when retrying the
+same request after a timeout.
+
 Validation and workflow rules:
 
 - Source and destination must be different.
 - Source and destination cannot be `TRANSIT` sites.
-- Showroom-to-showroom transfers are not allowed; they must go through a yard.
+- Showroom-to-showroom transfers are allowed for godown items (D-010).
+- Steel and cement must be dispatched from a `YARD`; they cannot be dispatched from a showroom.
 - The company must have an active `TRANSIT` site.
 - Quantities are exact decimals and are converted to the item base unit when a valid conversion exists.
 - Piece counts are required for piece-tracked items and are rejected for items that do not track pieces.
@@ -100,7 +115,7 @@ Transfer numbers use `T-000001`, `T-000002`, and so on. Gaps can occur if a disp
 `POST /api/v1/transfers/:id/receive`
 
 The receiving role must be `SHOWROOM_MANAGER`, `YARD_SUPERVISOR`, or `ADMINISTRATOR`. The actor must be
-assigned to the destination site.
+assigned to the destination site unless they are an administrator.
 
 The request contains optional `weightInKg` and one answer for every transfer line:
 
@@ -112,7 +127,8 @@ The request contains optional `weightInKg` and one answer for every transfer lin
 - optional `note`
 
 Every transfer line must be answered exactly once. A received quantity cannot be negative or exceed the
-dispatched quantity. Short lines require a reason.
+dispatched quantity. For piece-tracked items, the received piece count is checked independently of
+weight; a line can be short in either dimension or both. Any short line requires a reason.
 
 Stock is posted from the truck transit location to the destination location. This creates a
 `TRANSFER_IN` ledger movement. A transfer becomes `SHORT_OPEN` when:
@@ -129,8 +145,8 @@ requests cannot receive the same transfer twice.
 
 `POST /api/v1/transfers/:id/close`
 
-The closing role must be `YARD_SUPERVISOR` or `ADMINISTRATOR`. The actor must be assigned to either the
-source or destination site.
+The closing role must be `SHOWROOM_MANAGER`, `YARD_SUPERVISOR`, or `ADMINISTRATOR`. Non-administrators
+must be assigned to either the source or destination site.
 
 The close step:
 
@@ -138,7 +154,8 @@ The close step:
 - Requires a reason code when a quantity or piece shortfall remains.
 - Requires a supervisor note when the weight difference exceeds 0.5%.
 - Uses a guarded status update so the transfer cannot be closed twice.
-- Posts remaining truck quantities as `TRANSFER_SHORT`.
+- Posts remaining truck quantities and pieces as `TRANSFER_SHORT`; either dimension may be zero
+  when the other still has a shortfall.
 
 The shortfall is removed from the truck/transit balance and the transfer becomes `CLOSED`.
 
@@ -205,8 +222,9 @@ The Prisma models are in `api/prisma/schema.prisma`:
 
 ## 11. Verification Status
 
-The router is now mounted and uses the injected restricted application Prisma client. The
-latest reported API test run had one failing Ledger permission test; its authorization check has
-since been reordered, but the test has not yet been rerun. See
+The router is now mounted and uses the injected restricted application Prisma client. The latest
+reported API test run had one failing Ledger permission test; its authorization check has since
+been reordered, but that test and the newly added transfer tests have not yet been rerun. New
+Prisma migrations add stock-request RLS/grants and dispatch idempotency storage. See
 [`transfers-module-integration.md`](./transfers-module-integration.md) for the status and
 verification commands to rerun.
