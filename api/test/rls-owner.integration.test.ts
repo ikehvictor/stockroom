@@ -64,7 +64,7 @@ afterAll(async () => {
     await c.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
     await c.query(`DROP ROLE IF EXISTS ${ownerRole}`);
   });
-});
+}, 120_000);
 
 describe("row-level security with a non-superuser database owner (as on Render)", () => {
   it("lets the owner write company data and lets auth_lookup find the user", async () => {
