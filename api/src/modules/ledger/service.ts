@@ -723,6 +723,8 @@ export async function reverseMovement(
 /**
  * Derives stock on hand directly by summing signed movement_line quantities per bucket
  * (`SUM(qty)`), scoped strictly to `ctx.companyId` and separating GOOD, SECONDS, and SCRAP.
+ * Per BRD R2, every authenticated user may view stock across all sites in their company;
+ * foreign, nonexistent, or mismatched products/sites/locations return 404.
  */
 export async function getStockOnHand(
   tx: Prisma.TransactionClient,
@@ -739,48 +741,32 @@ export async function getStockOnHand(
     throw new LedgerNotFoundError(`Item ${query.productId} not found`);
   }
 
-  let readableSiteIds: string[] | null = null;
-  if (ctx.role !== UserRole.ADMINISTRATOR) {
-    const allowedSites = new Set(ctx.allowedSiteIds ?? []);
-    if (query.siteId) {
-      const targetSite = await tx.site.findUnique({
-        where: { id_companyId: { id: query.siteId, companyId: ctx.companyId } },
-        select: { id: true, kind: true, active: true },
-      });
-      if (!targetSite) {
-        throw new LedgerNotFoundError(`Site ${query.siteId} not found`);
-      }
-      if (!isSiteAuthorizedForActor(ctx, targetSite, allowedSites)) {
-        throw new LedgerForbiddenError(
-          "site_not_authorized",
-          `User is not authorized for site ${query.siteId}`,
-        );
-      }
-      readableSiteIds = [targetSite.id];
-    } else {
-      readableSiteIds = await getReadableSiteIds(tx, ctx);
+  if (query.siteId) {
+    const targetSite = await tx.site.findUnique({
+      where: { id_companyId: { id: query.siteId, companyId: ctx.companyId } },
+      select: { id: true },
+    });
+    if (!targetSite) {
+      throw new LedgerNotFoundError(`Site ${query.siteId} not found`);
     }
+  }
 
-    if (readableSiteIds.length === 0) {
-      return {
-        companyId: ctx.companyId,
-        productId: item.id,
-        item,
-        available: "0",
-        seconds: "0",
-        scrap: "0",
-        inTransit: "0",
-        bySite: [],
-        buckets: [],
-      };
+  if (query.locationId) {
+    const targetLocation = await tx.location.findUnique({
+      where: { id_companyId: { id: query.locationId, companyId: ctx.companyId } },
+      select: { id: true, siteId: true },
+    });
+    if (!targetLocation) {
+      throw new LedgerNotFoundError(`Location ${query.locationId} not found`);
+    }
+    if (query.siteId && targetLocation.siteId !== query.siteId) {
+      throw new LedgerNotFoundError(`Location ${query.locationId} not found at site ${query.siteId}`);
     }
   }
 
   const siteFilter = query.siteId
     ? Prisma.sql`AND "site_id" = ${query.siteId}`
-    : readableSiteIds
-      ? Prisma.sql`AND "site_id" IN (${Prisma.join(readableSiteIds)})`
-      : Prisma.empty;
+    : Prisma.empty;
   const locationFilter = query.locationId
     ? Prisma.sql`AND "location_id" = ${query.locationId}`
     : Prisma.empty;

@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { Redis as RedisClient } from "ioredis";
 import { Redis } from "ioredis";
 import request from "supertest";
@@ -23,6 +23,12 @@ describe("POST /api/v1/auth/login (PostgreSQL + Redis integration)", () => {
 
   let tempLoginRoleName: string | null = null;
   const createdCompanyIds: string[] = [];
+  const createdRateLimitKeys = new Set<string>();
+
+  function recordLoginRateLimitKey(login: string): void {
+    const digest = createHash("sha256").update(login.trim().toLowerCase(), "utf8").digest("hex");
+    createdRateLimitKeys.add(`auth:rl:login:${digest}`);
+  }
 
   let compAId = "";
   let compBId = "";
@@ -55,7 +61,10 @@ describe("POST /api/v1/auth/login (PostgreSQL + Redis integration)", () => {
           secret: opts?.jwtSecret ?? TEST_JWT_SECRET,
           expiresIn: "8h",
         },
-        rateLimitConfig: opts?.rateLimitConfig,
+        rateLimitConfig: opts?.rateLimitConfig ?? {
+          // Isolate from concurrent integration suites hitting POST /auth/login from localhost IP.
+          perIp: { windowMs: 60_000, maxAttempts: 1000 },
+        },
       },
     });
   }
@@ -143,6 +152,9 @@ describe("POST /api/v1/auth/login (PostgreSQL + Redis integration)", () => {
     multiSiteLogin = `multi_${suffix}`;
     noSiteLogin = `nosite_${suffix}`;
     inactiveUserLogin = `inactive_${suffix}`;
+    recordLoginRateLimitKey(multiSiteLogin);
+    recordLoginRateLimitKey(noSiteLogin);
+    recordLoginRateLimitKey(inactiveUserLogin);
 
     const [multiUser] = await Promise.all([
       adminPrisma.appUser.create({
@@ -206,6 +218,7 @@ describe("POST /api/v1/auth/login (PostgreSQL + Redis integration)", () => {
     siteB1Id = siteB1.id;
 
     companyBLogin = `compb_${suffix}`;
+    recordLoginRateLimitKey(companyBLogin);
     const compBUser = await adminPrisma.appUser.create({
       data: {
         companyId: compB.id,
@@ -226,6 +239,7 @@ describe("POST /api/v1/auth/login (PostgreSQL + Redis integration)", () => {
     });
     createdCompanyIds.push(compC.id);
     inactiveCompanyLogin = `inactco_${suffix}`;
+    recordLoginRateLimitKey(inactiveCompanyLogin);
     await adminPrisma.appUser.create({
       data: {
         companyId: compC.id,
@@ -246,10 +260,9 @@ describe("POST /api/v1/auth/login (PostgreSQL + Redis integration)", () => {
       await adminPrisma.company.deleteMany({ where: { id: companyId } });
     }
 
-    // Clean any rate-limit keys created during tests.
-    const keys = await redis.keys("auth:rl:*");
-    if (keys.length > 0) {
-      await redis.del(...keys);
+    // Clean only per-login rate-limit keys created by this suite (never shared localhost IP keys).
+    if (createdRateLimitKeys.size > 0) {
+      await redis.del(...createdRateLimitKeys);
     }
 
     await redis.quit();
@@ -340,8 +353,11 @@ describe("POST /api/v1/auth/login (PostgreSQL + Redis integration)", () => {
   it("returns identical generic 401 for unknown login, wrong password, inactive user, and inactive company", async () => {
     const app = buildTestApp();
 
+    const unknownLogin = `unknown_${randomUUID()}`;
+    recordLoginRateLimitKey(unknownLogin);
+
     const cases = [
-      { login: `unknown_${randomUUID()}`, password: validPassword },
+      { login: unknownLogin, password: validPassword },
       { login: multiSiteLogin, password: "WrongPassword!999" },
       { login: inactiveUserLogin, password: validPassword },
       { login: inactiveCompanyLogin, password: validPassword },
@@ -359,9 +375,10 @@ describe("POST /api/v1/auth/login (PostgreSQL + Redis integration)", () => {
 
   it("enforces Redis rate limit cleanly across repeated attempts for a login", async () => {
     const targetLogin = `ratelimit_${randomUUID()}`;
+    recordLoginRateLimitKey(targetLogin);
     const app = buildTestApp({
       rateLimitConfig: {
-        perIp: { windowMs: 30_000, maxAttempts: 50 },
+        perIp: { windowMs: 30_000, maxAttempts: 1000 },
         perLogin: { windowMs: 30_000, maxAttempts: 3 },
       },
     });
@@ -391,6 +408,8 @@ describe("POST /api/v1/auth/login (PostgreSQL + Redis integration)", () => {
     expect(resMissing.body.error).toBe("authentication_not_configured");
 
     // 2. Application DB unavailable (unreachable port)
+    const deadDbLogin = `failclosed_db_${randomUUID()}`;
+    recordLoginRateLimitKey(deadDbLogin);
     const deadDbUrl = new URL(env.DATABASE_URL);
     deadDbUrl.port = "59999";
     const deadAppPrisma = createAppPrisma(deadDbUrl.toString());
@@ -398,7 +417,7 @@ describe("POST /api/v1/auth/login (PostgreSQL + Redis integration)", () => {
       const deadDbApp = buildTestApp({ customAppPrisma: deadAppPrisma });
       const resDeadDb = await request(deadDbApp)
         .post("/api/v1/auth/login")
-        .send({ login: multiSiteLogin, password: validPassword });
+        .send({ login: deadDbLogin, password: validPassword });
       expect(resDeadDb.status).toBe(503);
       expect(resDeadDb.body.error).toBe("service_unavailable");
       expect(JSON.stringify(resDeadDb.body)).not.toContain("59999");
@@ -415,7 +434,10 @@ describe("POST /api/v1/auth/login (PostgreSQL + Redis integration)", () => {
     try {
       const deadRedisApp = buildTestApp({
         customRedis: deadRedis,
-        rateLimitConfig: { timeoutMs: 250 },
+        rateLimitConfig: {
+          perIp: { windowMs: 60_000, maxAttempts: 1000 },
+          timeoutMs: 250,
+        },
       });
       const resDeadRedis = await request(deadRedisApp)
         .post("/api/v1/auth/login")
@@ -430,6 +452,8 @@ describe("POST /api/v1/auth/login (PostgreSQL + Redis integration)", () => {
     // 4. Unexpected DB error
     const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
+      const unexpectedDbLogin = `failclosed_err_${randomUUID()}`;
+      recordLoginRateLimitKey(unexpectedDbLogin);
       const brokenPrisma = {
         $queryRaw: vi.fn(async () => {
           throw new Error("internal relation app_user schema dump");
@@ -438,7 +462,7 @@ describe("POST /api/v1/auth/login (PostgreSQL + Redis integration)", () => {
       const unexpectedApp = buildTestApp({ customAppPrisma: brokenPrisma });
       const resUnexpected = await request(unexpectedApp)
         .post("/api/v1/auth/login")
-        .send({ login: multiSiteLogin, password: validPassword });
+        .send({ login: unexpectedDbLogin, password: validPassword });
       expect(resUnexpected.status).toBe(500);
       expect(resUnexpected.body).toMatchObject({ error: "internal_error" });
       expect(JSON.stringify(resUnexpected.body)).not.toContain("app_user");
