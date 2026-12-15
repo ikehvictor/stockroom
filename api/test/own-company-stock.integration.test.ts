@@ -147,6 +147,7 @@ describe("Module 2 – Authenticated Own-Company Stock Access (PostgreSQL + RLS 
         baseUnit: companyA.items.unitCode,
         tracksPieces: true,
       },
+      hiddenBuckets: 0,
       available: "100",
       seconds: "0",
       scrap: "0",

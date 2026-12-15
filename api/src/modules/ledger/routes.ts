@@ -190,6 +190,15 @@ export function createLedgerRouter(deps: LedgerRouterDeps): Router {
       const auth = getAuthContext(res)!;
       const headerKey = req.header("Idempotency-Key")?.trim();
       const input = normalizeMovementBody(req.body, headerKey || undefined);
+      
+      // Count adjustments are posted only by approving and posting a count (counts module).
+      if (input.type === MovementType.COUNT_ADJUST) {
+        throw new LedgerValidationError(
+          "count_adjust_via_counts_only",
+          "COUNT_ADJUST movements are posted only by approving and posting a count",
+        );
+      }
+      
       const result = await postMovementWithRetry(deps.prisma!, auth, input);
 
       if (!result.replayed && result.changedEvents.length > 0 && deps.onStockChanged) {

@@ -6,6 +6,13 @@
 // Tenant rule (BRD R3, Annexure A.2): every business record belongs to exactly
 // one company. Child tables point at their parent with (id, company_id), so a
 // row can never reference another company's record.
+// Organisation tables (company, site, location, app_user, user_site) and the
+// item master tables (category, brand, supplier, unit, item, item_source_key,
+// item_unit), as laid out in design.md.
+//
+// Tenant rule (BRD R3, Annexure A.2): every business record belongs to exactly
+// one company. Child tables point at their parent with (id, company_id), so a
+// row can never reference another company's record.
 
 generator client {
   provider = "prisma-client"
@@ -59,27 +66,29 @@ model Company {
   active    Boolean  @default(true)
   createdAt DateTime @default(now())
 
-  sites          Site[]
-  locations      Location[]
-  users          AppUser[]
-  userSites      UserSite[]
-  categories     Category[]
-  brands         Brand[]
-  suppliers      Supplier[]
-  items          Item[]
-  itemSourceKeys ItemSourceKey[]
-  itemUnits      ItemUnit[]
-  transfers      Transfer[]
-  transferLines  TransferLine[]
-  counts         Count[]
-  countlines     CountLine[]
-  movements      Movement[]
-  movementLines  MovementLine[]
-  stockBalances  StockBalance[]
-  purchaseOrders PurchaseOrder[]
-  poLines        PoLine[]
-  receipts       Receipt[]
-  receiptLines   ReceiptLine[]
+  sites             Site[]
+  locations         Location[]
+  users             AppUser[]
+  userSites         UserSite[]
+  categories        Category[]
+  brands            Brand[]
+  suppliers         Supplier[]
+  items             Item[]
+  itemSourceKeys    ItemSourceKey[]
+  itemUnits         ItemUnit[]
+  transfers         Transfer[]
+  transferLines     TransferLine[]
+  stockRequests     StockRequest[]
+  stockRequestLines StockRequestLine[]
+  counts            Count[]
+  countlines        CountLine[]
+  movements         Movement[]
+  movementLines     MovementLine[]
+  stockBalances     StockBalance[]
+  purchaseOrders    PurchaseOrder[]
+  poLines           PoLine[]
+  receipts          Receipt[]
+  receiptLines      ReceiptLine[]
 }
 
 // ---------------------------------------------------------------------------
@@ -96,15 +105,17 @@ model Site {
   hasWeighbridge Boolean  @default(false) @map("has_weighbridge")
   active         Boolean  @default(true)
 
-  company        Company         @relation(fields: [companyId], references: [id])
-  transfersFrom  Transfer[]      @relation("TransferFrom")
-  transfersTo    Transfer[]      @relation("TransferTo")
-  locations      Location[]
-  userSites      UserSite[]
-  Count          Count[]
-  movementLines  MovementLine[]
-  stockBalances  StockBalance[]
-  purchaseOrders PurchaseOrder[]
+  company           Company         @relation(fields: [companyId], references: [id])
+  transfersFrom     Transfer[]      @relation("TransferFrom")
+  transfersTo       Transfer[]      @relation("TransferTo")
+  locations         Location[]
+  userSites         UserSite[]
+  Count             Count[]
+  movementLines     MovementLine[]
+  stockBalances     StockBalance[]
+  purchaseOrders    PurchaseOrder[]
+  stockRequestsFrom StockRequest[]  @relation("StockRequestFrom")
+  stockRequestsTo   StockRequest[]  @relation("StockRequestTo")
 
   @@unique([id, companyId])
   @@unique([companyId, code])
@@ -126,6 +137,7 @@ model Location {
   CountLines       CountLine[]
   movementLines    MovementLine[]
   stockBalances    StockBalance[]
+  counts           Count[]
 
   @@unique([id, companyId])
   @@unique([siteId, code])
@@ -152,6 +164,7 @@ model AppUser {
   approvedMovements Movement[]      @relation("MovementApprover")
   purchaseOrders    PurchaseOrder[]
   receipts          Receipt[]
+  countsRejected    Count[]         @relation("CountRejecter")
 
   @@unique([id, companyId])
   @@index([companyId])
@@ -186,6 +199,7 @@ model Category {
 
   company Company @relation(fields: [companyId], references: [id])
   items   Item[]
+  counts  Count[]
 
   @@unique([id, companyId])
   @@unique([companyId, name])
@@ -250,17 +264,18 @@ model Item {
   tracksPieces Boolean  @default(false) @map("tracks_pieces")
   active       Boolean  @default(true)
 
-  company       Company         @relation(fields: [companyId], references: [id])
-  category      Category        @relation(fields: [categoryId, companyId], references: [id, companyId])
-  brand         Brand           @relation(fields: [brandId, companyId], references: [id, companyId])
-  baseUnitOf    Unit            @relation(fields: [baseUnit], references: [code])
-  units         ItemUnit[]
-  sourceKeys    ItemSourceKey[]
-  transferLines TransferLine[]
-  CountLines    CountLine[]
-  movementLines MovementLine[]
-  stockBalances StockBalance[]
-  poLines       PoLine[]
+  company           Company            @relation(fields: [companyId], references: [id])
+  category          Category           @relation(fields: [categoryId, companyId], references: [id, companyId])
+  brand             Brand              @relation(fields: [brandId, companyId], references: [id, companyId])
+  baseUnitOf        Unit               @relation(fields: [baseUnit], references: [code])
+  units             ItemUnit[]
+  sourceKeys        ItemSourceKey[]
+  transferLines     TransferLine[]
+  CountLines        CountLine[]
+  movementLines     MovementLine[]
+  stockBalances     StockBalance[]
+  poLines           PoLine[]
+  stockRequestLines StockRequestLine[]
 
   @@unique([id, companyId])
   @@unique([companyId, code])
@@ -310,22 +325,28 @@ enum TransferStatus {
   CLOSED
 }
 
+// ---------------------------------------------------------------------------
+// Transfer and Count schema -module 3 Diya
+//---------------------------------------------------------------------------
+
 model Transfer {
-  id                Int            @id @default(autoincrement())
-  companyId         String         @map("company_id")
-  number            String
-  fromSiteId        String         @map("from_site_id")
-  toSiteId          String         @map("to_site_id")
-  transitLocationId String         @unique @map("transit_location_id")
-  truckNo           String?        @map("truck_no")
-  driver            String?
-  loadedBy          String?        @map("loaded_by")
-  slipNo            String?        @map("slip_no")
-  status            TransferStatus @default(IN_TRANSIT)
-  weightOutKg       Decimal?       @map("weight_out_kg") @db.Decimal(14, 3)
-  weightInKg        Decimal?       @map("weight_in_kg") @db.Decimal(14, 3)
-  supervisorNote    String?        @map("supervisor_note")
-  dispatchedAt      DateTime       @default(now()) @map("dispatched_at")
+  id                     Int            @id @default(autoincrement())
+  companyId              String         @map("company_id")
+  number                 String
+  fromSiteId             String         @map("from_site_id")
+  toSiteId               String         @map("to_site_id")
+  transitLocationId      String         @unique @map("transit_location_id")
+  truckNo                String?        @map("truck_no")
+  driver                 String?
+  loadedBy               String?        @map("loaded_by")
+  slipNo                 String?        @map("slip_no")
+  status                 TransferStatus @default(IN_TRANSIT)
+  weightOutKg            Decimal?       @map("weight_out_kg") @db.Decimal(14, 3)
+  weightInKg             Decimal?       @map("weight_in_kg") @db.Decimal(14, 3)
+  supervisorNote         String?        @map("supervisor_note")
+  dispatchIdempotencyKey String?        @map("dispatch_idempotency_key") @db.VarChar(200)
+  dispatchPayloadHash    String?        @map("dispatch_payload_hash") @db.Char(64)
+  dispatchedAt           DateTime       @default(now()) @map("dispatched_at")
 
   company         Company        @relation(fields: [companyId], references: [id], onDelete: Restrict)
   fromSite        Site           @relation("TransferFrom", fields: [fromSiteId, companyId], references: [id, companyId], onDelete: Restrict)
@@ -336,24 +357,25 @@ model Transfer {
 
   @@unique([id, companyId])
   @@unique([companyId, number])
+  @@unique([companyId, dispatchIdempotencyKey])
   @@index([companyId, status])
   @@map("transfer")
 }
 
 model TransferLine {
-  id             Int      @id @default(autoincrement())
-  companyId      String   @map("company_id")
-  transferId     Int      @map("transfer_id")
-  itemId         String   @map("item_id")
+  id             Int        @id @default(autoincrement())
+  companyId      String     @map("company_id")
+  transferId     Int        @map("transfer_id")
+  itemId         String     @map("item_id")
   // TODO: Uncomment when the StockGrade enum is added.
-  // grade       StockGrade  @default(GOOD)
-  lengthMm       Int?     @map("length_mm")
-  qty            Decimal  @db.Decimal(14, 3)
+  grade          StockGrade @default(GOOD)
+  lengthMm       Int?       @map("length_mm")
+  qty            Decimal    @db.Decimal(14, 3)
   pieces         Int?
-  receivedQty    Decimal? @map("received_qty") @db.Decimal(14, 3)
-  receivedPieces Int?     @map("received_pieces")
-  shortfallQty   Decimal? @map("shortfall_qty") @db.Decimal(14, 3)
-  shortReason    String?  @map("short_reason")
+  receivedQty    Decimal?   @map("received_qty") @db.Decimal(14, 3)
+  receivedPieces Int?       @map("received_pieces")
+  shortfallQty   Decimal?   @map("shortfall_qty") @db.Decimal(14, 3)
+  shortReason    String?    @map("short_reason")
 
   company  Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
   transfer Transfer @relation(fields: [transferId, companyId], references: [id, companyId], onDelete: Restrict)
@@ -361,6 +383,38 @@ model TransferLine {
 
   @@index([companyId, transferId])
   @@map("transfer_line")
+}
+
+model StockRequest {
+  id         Int    @id @default(autoincrement())
+  companyId  String @map("company_id")
+  fromSiteId String @map("from_site_id")
+  toSiteId   String @map("to_site_id")
+  status     String
+
+  company  Company            @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  fromSite Site               @relation("StockRequestFrom", fields: [fromSiteId, companyId], references: [id, companyId], onDelete: Restrict)
+  toSite   Site               @relation("StockRequestTo", fields: [toSiteId, companyId], references: [id, companyId], onDelete: Restrict)
+  lines    StockRequestLine[]
+
+  @@unique([id, companyId])
+  @@index([companyId, status])
+  @@map("stock_request")
+}
+
+model StockRequestLine {
+  id        Int     @id @default(autoincrement())
+  companyId String  @map("company_id")
+  requestId Int     @map("request_id")
+  itemId    String  @map("item_id")
+  qty       Decimal @db.Decimal(14, 3)
+
+  company Company      @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  request StockRequest @relation(fields: [requestId, companyId], references: [id, companyId], onDelete: Restrict)
+  item    Item         @relation(fields: [itemId, companyId], references: [id, companyId], onDelete: Restrict)
+
+  @@index([companyId, requestId])
+  @@map("stock_request_line")
 }
 
 enum CountStatus {
@@ -377,42 +431,51 @@ enum CountScope {
 }
 
 model Count {
-  id        String @id @default(uuid())
-  companyId String @map("company_id")
-  siteId    String @map("site_id")
-
-  scope  CountScope
-  status CountStatus @default(OPEN)
+  id         String      @id @default(uuid())
+  companyId  String      @map("company_id")
+  siteId     String      @map("site_id")
+  locationId String?     @map("location_id") // set when scope = LOCATION
+  categoryId String?     @map("category_id") // set when scope = CATEGORY
+  scope      CountScope
+  status     CountStatus @default(OPEN)
 
   countedBy  String  @map("counted_by")
   approvedBy String? @map("approved_by")
 
-  createdAt   DateTime  @default(now()) @map("created_at")
-  submittedAt DateTime? @map("submitted_at")
-  approvedAt  DateTime? @map("approved_at")
-  postedAt    DateTime? @map("posted_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  submittedAt     DateTime? @map("submitted_at")
+  approvedAt      DateTime? @map("approved_at")
+  postedAt        DateTime? @map("posted_at")
+  rejectedBy      String?   @map("rejected_by")
+  rejectedAt      DateTime? @map("rejected_at")
+  rejectionReason String?   @map("rejection_reason")
 
-  company  Company     @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  site     Site        @relation(fields: [siteId, companyId], references: [id, companyId], onDelete: Restrict)
-  counter  AppUser     @relation("CountCounter", fields: [countedBy, companyId], references: [id, companyId], onDelete: Restrict)
-  approver AppUser?    @relation("CountApprover", fields: [approvedBy, companyId], references: [id, companyId], onDelete: Restrict)
+  company  Company   @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  site     Site      @relation(fields: [siteId, companyId], references: [id, companyId], onDelete: Restrict)
+  location Location? @relation(fields: [locationId, companyId], references: [id, companyId], onDelete: Restrict)
+  category Category? @relation(fields: [categoryId, companyId], references: [id, companyId], onDelete: Restrict)
+  counter  AppUser   @relation("CountCounter", fields: [countedBy, companyId], references: [id, companyId], onDelete: Restrict)
+  approver AppUser?  @relation("CountApprover", fields: [approvedBy, companyId], references: [id, companyId], onDelete: Restrict)
+
+  rejecter AppUser?    @relation("CountRejecter", fields: [rejectedBy, companyId], references: [id, companyId], onDelete: Restrict)
   lines    CountLine[]
 
   @@unique([id, companyId])
   @@index([companyId, siteId, status])
+  @@index([companyId, countedBy, status])
   @@map("count")
 }
 
 model CountLine {
-  id         String   @id @default(uuid())
-  companyId  String   @map("company_id")
-  countId    String   @map("count_id")
-  itemId     String   @map("item_id")
-  locationId String   @map("location_id")
+  id         String     @id @default(uuid())
+  companyId  String     @map("company_id")
+  countId    String     @map("count_id")
+  itemId     String     @map("item_id")
+  locationId String     @map("location_id")
   // TODO: Uncomment when the StockGrade enum is added.
-  // grade       StockGrade  @default(GOOD)
+  grade      StockGrade @default(GOOD)
   // grade           StockGrade
-  lengthMm   Decimal? @map("length_mm") @db.Decimal(10, 2)
+  lengthMm   Decimal?   @map("length_mm") @db.Decimal(10, 2)
 
   expectedQty Decimal  @map("expected_qty") @db.Decimal(18, 3)
   countedQty  Decimal? @map("counted_qty") @db.Decimal(18, 3)

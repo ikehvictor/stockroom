@@ -8,6 +8,8 @@ import { createLedgerRouter, type LedgerRouterDeps } from "./modules/ledger/rout
 import { createItemsRouter, type ItemsRouterDeps } from "./modules/items/routes.js";
 import { createImportsRouter, type ImportsRouterDeps } from "./modules/loader/routes.js";
 import { createReceivingRouter, type ReceivingRouterDeps } from "./modules/receiving/routes.js";
+import { createCountsRouter, type CountsRouterDeps } from "./modules/counts/routers.js";
+import { createTransferRouter, type TransferRouterDeps } from "./modules/transfers/routes.js";
 
 /** A dependency the health check probes. Resolves when up, rejects when down. */
 export type HealthProbe = () => Promise<unknown>;
@@ -35,6 +37,10 @@ export interface AppDeps {
   receiving?: ReceivingRouterDeps;
   /** Write one log line per API request (id, method, path, status, time). */
   logRequests?: boolean;
+  /** Stock Counts router dependencies. */
+  counts?: CountsRouterDeps;
+  /** Transfers and stock requests router dependencies. */
+  transfers?: TransferRouterDeps;
   /**
    * Number of reverse proxies in front of the API (Express "trust proxy"). Render has one,
    * so the login rate limit sees the caller's IP rather than the proxy's. Leave unset when
@@ -67,7 +73,7 @@ export function createApp(deps: AppDeps): Express {
   app.use(requestContext());
   if (deps.logRequests) app.use(accessLog());
   if (deps.trustProxyHops) app.set("trust proxy", deps.trustProxyHops);
-  app.use(express.json({ limit: "1mb" }));
+      app.use(express.json({ limit: "1mb" }));
 
   app.use((req, res, next) => {
     const origin = req.headers.origin;
@@ -115,6 +121,13 @@ export function createApp(deps: AppDeps): Express {
 
   if (deps.receiving) {
     app.use("/api/v1", createReceivingRouter(deps.receiving));
+  }
+
+  if (deps.counts) {
+    app.use("/api/v1", createCountsRouter(deps.counts));
+  }
+  if (deps.transfers) {
+    app.use("/api/v1", createTransferRouter(deps.transfers));
   }
 
   if (deps.ledger) {

@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -50,7 +50,7 @@ beforeAll(async () => {
     await c.query(`CREATE DATABASE ${dbName} OWNER ${ownerRole}`);
   });
   const ownerUrl = urlFor(ownerRole, ownerPassword, dbName);
-  execFileSync("npx", ["prisma", "migrate", "deploy"], {
+  execSync("prisma migrate deploy", {
     env: { ...process.env, DATABASE_URL: ownerUrl },
     stdio: "pipe",
   });
@@ -64,7 +64,7 @@ afterAll(async () => {
     await c.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
     await c.query(`DROP ROLE IF EXISTS ${ownerRole}`);
   });
-});
+}, 120_000);
 
 describe("row-level security with a non-superuser database owner (as on Render)", () => {
   it("lets the owner write company data and lets auth_lookup find the user", async () => {
