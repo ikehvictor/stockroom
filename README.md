@@ -66,7 +66,9 @@ Staging runs from [`render.yaml`](render.yaml), a Render Blueprint. It creates:
 - `stockroom-db`: PostgreSQL;
 - `stockroom-redis`: Redis (Render Key Value), reachable only from our Render services.
 
-Every merge to `main` deploys automatically. On each start, Render applies any new database
+Staging address: <https://stockroom-staging-t0cb.onrender.com> (Render added the `-t0cb`
+suffix to each name). The Blueprint and the service both follow the `develop` branch, so
+every merge to `develop` deploys automatically. On each start, Render applies any new database
 migrations (`prisma migrate deploy`) and then starts the API. Render checks
 `/api/v1/health` and only switches to the new version when it answers OK.
 
@@ -136,8 +138,11 @@ render.yaml                staging services on Render
 
 ## How we work
 
-- Never commit straight to `main`. Make a branch for each task, for example `task/item-master`.
-- Open a pull request and ask one teammate to review it before merging.
+- Never commit straight to `main` or `develop`. Make a branch for each task from `develop`,
+  for example `task/item-master`.
+- Open a pull request into `develop` and ask one teammate to review it before merging. Merging
+  deploys it to staging.
+- `develop` is merged into `main` through a pull request when it is ready to release.
 - Commit from your own GitHub account, in small commits with clear messages.
 - Never commit passwords or keys. Only `api/.env.example` is committed.
 - Record design decisions in `docs/decisions.md`.
@@ -145,20 +150,24 @@ render.yaml                staging services on Render
 ## Loading the client item file
 
 The item file loader runs as a BullMQ background job (design section 6). It reads the client's
-`.xlsx` export, applies the load rules in `api/src/modules/loader/rules.ts`, and writes a
-row-by-row CSV report: every row is `LOADED`, `CORRECTED` (with what changed or which
-quantities were held back) or `SKIPPED` (with the reason). Loading the same file twice gives
-the same report.
+`.xlsx` export, applies the load rules in `api/src/modules/loader/rules.ts`, saves the items to
+the database (`api/src/modules/loader/save.ts`), and writes a row-by-row CSV report: every row is
+`LOADED`, `CORRECTED` (with what changed or which quantities were held back) or `SKIPPED` (with
+the reason). Loading the same file again creates no new items and gives the same report.
+Opening stock is not saved yet (decision D-009).
+
+The API runs the worker in its own process, so on staging an Administrator loads the file by
+sending it to `POST /api/v1/imports/item-file` (body: the `.xlsx` file); the answer has the
+summary and a link to download the report. Locally you can also use the command line:
 
 ```bash
 docker compose up -d
-npm run worker -w api                                   # terminal 1: the worker
-npm run load:items -w api -- /path/to/item-file.xlsx    # terminal 2: queue a load and wait
+npm run dev -w api              # terminal 1: the API, which also runs the worker
+npm run load:items -w api -- /path/to/item-file.xlsx <company-id>   # terminal 2
 ```
 
-Reports go to `reports/` (git-ignored, because they contain client data). The client file
-itself is confidential: never commit it. Saving items and opening stock to the database is
-added once the item and ledger tables exist.
+Reports go to `reports/<company-id>/` (git-ignored, because they contain client data). The
+client file itself is confidential: never commit it.
 
 ## Fixed API addresses
 

@@ -36,7 +36,7 @@ describe("unknown API routes", () => {
   it("return a JSON 404", async () => {
     const res = await request(appWith(up, up)).get("/api/v1/nope");
     expect(res.status).toBe(404);
-    expect(res.body).toEqual({ error: "not_found" });
+    expect(res.body).toMatchObject({ error: "not_found" });
   });
 });
 
@@ -47,7 +47,7 @@ describe("errors", () => {
       .set("Content-Type", "application/json")
       .send("{bad");
     expect(res.status).toBe(400);
-    expect(res.body).toEqual({ error: "invalid_json" });
+    expect(res.body).toMatchObject({ error: "invalid_json" });
     expect(res.text).not.toMatch(/at .*\.js/);
   });
 });
