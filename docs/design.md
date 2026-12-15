@@ -143,9 +143,30 @@ the fixed list in rule 9 (`OTHER` requires a note) — exact enum values **OPEN*
 
 | Table | Main columns |
 |---|---|
-| `transfer` | company_id, number, from_site_id, to_site_id, transit_location_id, truck_no, driver, loaded_by, slip_no, status (`IN_TRANSIT`, `SHORT_OPEN`, `CLOSED`), weight_out_kg, weight_in_kg, supervisor_note |
-| `transfer_line` | company_id, transfer_id, item_id, grade, length_mm, qty, pieces, received_qty, received_pieces, short_reason. `CHECK (received_qty <= qty)` |
+| `transfer` | company_id, number, from_site_id, to_site_id, transit_location_id, truck_no, driver, loaded_by, slip_no, status (`RESERVED`, `IN_TRANSIT`, `SHORT_OPEN`, `CLOSED`), weight_out_kg, weight_in_kg, supervisor_note, project_id, reservation_expires_at |
+| `transfer_line` | company_id, transfer_id, item_id, source_location_id, grade, length_mm, qty, pieces, reserved_qty, received_qty, received_pieces, short_reason. `CHECK (received_qty <= qty)` |
 | `stock_request`, `stock_request_line` | company_id, from_site_id, to_site_id, status; lines with item_id and qty (R21) |
+
+**Reservations** (implemented within Transfers; no separate module or table-Diya)
+
+A reservation is represented by a `transfer` in `RESERVED` status and its `transfer_line`
+rows. It records the builder's project (`project_id`), the source yard, the source location
+for each reserved line, the reserved quantity, and an expiry time 15 days after creation.
+`reserved_qty` is in the item's base unit. Reservation creation validates that the yard has
+enough unreserved stock for every requested line. It does **not** post a movement or change
+`stock_balance`; it reduces the quantity available to other stock-consuming operations.
+
+An unexpired reservation is active while its transfer is `RESERVED` and
+`reservation_expires_at` is in the future. At expiry it no longer reduces available stock;
+this is a logical release, not a physical stock movement. Reservation creation and stock
+consumption must use a consistent transaction and bucket-locking strategy so concurrent
+operations cannot reserve or consume the same available stock.
+
+Dispatching a reservation consumes its reserved quantity and continues through the existing
+transfer workflow: the transfer becomes `IN_TRANSIT` and the Ledger records the physical
+`TRANSFER_OUT` movement. Receiving, shortfall recording, and closing retain their existing
+behavior. Every other operation that consumes stock must also subtract active reservations
+when validating availability; this rule applies beyond Transfers.
 
 **Counts** (owner: Diya)
 
@@ -267,6 +288,7 @@ are serialised by the lock in step 3, their `seq` order is the order they were a
 | Dispatch (R18, R19) | `−qty` at the sender, `+qty` into the transfer's own `TRANSIT` location | Validation uses item classification and `site.kind` (`D-010`): showroom-to-showroom transfers are allowed for godown items; **Steel and Cement must move only from a `YARD` site** (never from a showroom). Showrooms do not hold steel, and steel transfers involving a location without a weighbridge (`has_weighbridge = false`) are exceptional — stop and obtain client confirmation before implementing any weight-recording method (`D-012`) |
 | Receive transfer | `−received` from the transfer's `TRANSIT` location, `+received` at the destination | `UPDATE transfer SET status = … WHERE id = $1 AND status = 'IN_TRANSIT'` must update one row, so a second or parallel receive gets 409 (acceptance 6). `received ≤ dispatched` per line. Do not assume standard, estimated, or dispatched weight for steel without a weighbridge (`D-012`) |
 | Shortfall (R20) | The short quantity stays in the transfer's `TRANSIT` location and the transfer is `SHORT_OPEN` until someone closes it with a reason; `TRANSFER_SHORT` then moves it out | Steel weight difference > 0.5% needs the yard supervisor's note before closing (rule 5). Within 0.5%, the weight difference is closed automatically with reason `OTHER` and the note "weight within tolerance (rule 5)" |
+| Reservation (within Transfers) | None | A `RESERVED` transfer and its lines hold a 15-day, project-linked commitment against yard stock. Validate against on-hand minus active reservations, scoped to the source stock bucket. No Ledger movement or `stock_balance` change occurs until dispatch. At expiry the hold stops reducing available stock without a physical movement. All stock-consuming operations must honor active reservations, not only transfers |
 | Cut (R31–R33) | `−1` bar from its bucket; cut pieces issued against a slip; `+1` offcut at its length and location | Weight split by length (section 5). Offcut shorter than the item minimum (rule 3: 1 m TMT, 0.5 m pipe) goes to `SCRAP` |
 | Regrade (R36) | `−qty` GOOD, `+qty` SECONDS or SCRAP, carrying the cost | Reason required. Above 20 boxes, 100 kg or Rs. 10,000 at cost the request waits as `PENDING` for an administrator, who is recorded as `approved_by` (rule 7) |
 | Dispose | `−qty` SCRAP when scrap leaves the yard | Reason and slip number required |
@@ -443,5 +465,6 @@ BRD section 10 asks us to turn expectations into numbers. To be agreed with the 
 | Exact `ReasonCode` enum values (BRD rule 9) | **OPEN** | Section 3.2 references the fixed list in BRD rule 9 (`OTHER` requires a note). Exact list must be extracted from the approved BRD (`docs/private/`). | Nithiya (Client Lead), Diya, Victor, Mentor |
 | `StockBalance.cost_value` precision | **OPEN** | Section 3.2 specifies `numeric(18,3)` for `qty` and `numeric(14,4)` for `unit_cost`, but `cost_value` precision/scale (e.g. `numeric(18,4)`) is not yet frozen. | Nithiya, Mentor |
 | RLS deployment strategy | **OPEN** | Whether `stockroom_app` + `stockroom_ops` + `auth_lookup(login)` can run across Docker, CI, and Render's single `DATABASE_URL`, or whether we fall back to Layers 1 + 2 (risk K3). | Nithiya, Victor, Diya, Mentor |
+| Reservation project and piece tracking | **OPEN** | `project_id` must be validated against the builder's company-owned project. Confirm the project master/FK target. For items tracking both weight and pieces independently, confirm whether reservation lines must store a separate reserved piece count as well as `reserved_qty`, so availability cannot be oversubscribed in either dimension. | Diya, Ledger owner, Mentor |
 | Tiles lot/shade tracking in `movement_line` & `stock_balance` (`D-011`) | **OPEN** | Confirm whether Module 3 buckets remain `(company_id, item_id, site_id, location_id, grade, length_mm)` with shade/lot & coverage on Receiving only, or require lot-aware stock buckets. | Nithiya, Victor, Diya, Mentor, Client |
 | Exact API request/response contracts (BRD Annexure A.3) | **OPEN** | Endpoint paths are fixed (`README.md`), but exact JSON request/response field shapes where not specified here (e.g. `POST /api/v1/auth/login`, `GET /api/v1/stock?productId=`, `POST /api/v1/movements`) must be confirmed against BRD Annexure A.3. | Nithiya, Victor, Diya, Mentor |
