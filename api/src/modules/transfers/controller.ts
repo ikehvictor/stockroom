@@ -1,6 +1,8 @@
 import type { Request, RequestHandler, Response } from "express";
 import type { PrismaClient } from "../../generated/prisma/client.js";
-import type { AuthContext, OnStockChanged } from "../ledger/types.js";
+import { CompanyTransactionBusyError, InvalidCompanyIdError } from "../../lib/with-company.js";
+import { isDatabaseConnectivityError } from "../auth/errors.js";
+import { LedgerError, type AuthContext, type OnStockChanged } from "../ledger/types.js";
 import {
   closeTransfer as closeTransferService,
   createStockRequest as createStockRequestService,
@@ -44,9 +46,31 @@ function getIdempotencyKey(req: Request): string | undefined {
   return key;
 }
 
+/** Answers known failures in the API's one error format; anything else goes to the last handler. */
 function handleError(error: unknown, res: Response): void {
   if (error instanceof TransferError) {
-    res.status(error.status).json({ error: { code: error.code, message: error.message } });
+    res.status(error.status).json({ error: error.code, message: error.message });
+    return;
+  }
+  // The ledger refused a line, e.g. all the bars but not all the weight (R28).
+  if (error instanceof LedgerError) {
+    res.status(error.status).json({
+      error: error.code,
+      message: error.message,
+      ...(error.details ? { details: error.details } : {}),
+    });
+    return;
+  }
+  if (error instanceof CompanyTransactionBusyError) {
+    res.status(503).json({ error: "busy_try_again", message: "Database busy, please retry" });
+    return;
+  }
+  if (error instanceof InvalidCompanyIdError) {
+    res.status(401).json({ error: "unauthorized", message: "Authenticated companyId is invalid" });
+    return;
+  }
+  if (isDatabaseConnectivityError(error)) {
+    res.status(503).json({ error: "service_unavailable", message: "Database service temporarily unavailable" });
     return;
   }
   if (error instanceof Error) {

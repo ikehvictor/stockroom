@@ -166,9 +166,18 @@ function needsAdministrator(expectedQty: Decimal.Value, varianceQty: Decimal): b
   return varianceQty.abs().gt(expected.times(MANAGER_VARIANCE_RATIO));
 }
 
+/** Bars count as much as weight: 5 bars missing needs an administrator even when the kilos match. */
+function lineNeedsAdministrator(rec: CountLineRecord): boolean {
+  const variance = lineVariance(rec);
+  return (
+    needsAdministrator(rec.expectedQty, variance.qty) ||
+    needsAdministrator(rec.expectedPieces ?? 0, new Decimal(variance.pieces ?? 0))
+  );
+}
+
 function assertWithinApprovalLimit(role: UserRole, records: CountLineRecord[]): void {
   if (role === UserRole.ADMINISTRATOR) return;
-  const blocked = records.find((rec) => needsAdministrator(rec.expectedQty, lineVariance(rec).qty));
+  const blocked = records.find(lineNeedsAdministrator);
   if (blocked) {
     throw new CountError(
       403,
@@ -323,7 +332,7 @@ function toReviewLine(rec: CountLineRecord): CountReviewLineDTO {
     expectedPieces: rec.expectedPieces,
     countedPieces: rec.countedPieces,
     variancePieces: variance.pieces,
-    requiresAdministrator: needsAdministrator(rec.expectedQty, variance.qty),
+    requiresAdministrator: lineNeedsAdministrator(rec),
     countedAt: rec.countedAt ? rec.countedAt.toISOString() : null,
   };
 }
