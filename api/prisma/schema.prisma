@@ -133,6 +133,7 @@ model Location {
   movementLines    MovementLine[]
   stockBalances    StockBalance[]
   counts Count[]
+  transferLinesFrom TransferLine[] @relation("TransferLineFromLocation")
 
   @@unique([id, companyId])
   @@unique([siteId, code])
@@ -313,6 +314,7 @@ model ItemUnit {
 }
 
 enum TransferStatus {
+  RESERVED
   IN_TRANSIT
   SHORT_OPEN
   CLOSED
@@ -327,8 +329,8 @@ model Transfer {
   companyId         String         @map("company_id")
   number            String
   fromSiteId        String         @map("from_site_id")
-  toSiteId          String         @map("to_site_id")
-  transitLocationId String         @unique @map("transit_location_id")
+  toSiteId          String?        @map("to_site_id")
+  transitLocationId String?        @unique @map("transit_location_id")
   truckNo           String?        @map("truck_no")
   driver            String?
   loadedBy          String?        @map("loaded_by")
@@ -340,11 +342,13 @@ model Transfer {
   dispatchIdempotencyKey String?        @map("dispatch_idempotency_key") @db.VarChar(200)
   dispatchPayloadHash    String?        @map("dispatch_payload_hash") @db.Char(64)
   dispatchedAt      DateTime       @default(now()) @map("dispatched_at")
+  projectId             String?
+  reservationExpiresAt  DateTime?
 
   company         Company        @relation(fields: [companyId], references: [id], onDelete: Restrict)
   fromSite        Site           @relation("TransferFrom", fields: [fromSiteId, companyId], references: [id, companyId], onDelete: Restrict)
-  toSite          Site           @relation("TransferTo", fields: [toSiteId, companyId], references: [id, companyId], onDelete: Restrict)
-  transitLocation Location       @relation(fields: [transitLocationId, companyId], references: [id, companyId], onDelete: Restrict)
+  toSite          Site?          @relation("TransferTo", fields: [toSiteId, companyId], references: [id, companyId], onDelete: Restrict)
+  transitLocation Location?      @relation(fields: [transitLocationId, companyId], references: [id, companyId], onDelete: Restrict)
   loader          AppUser?       @relation(fields: [loadedBy, companyId], references: [id, companyId], onDelete: Restrict)
   lines           TransferLine[]
 
@@ -352,6 +356,7 @@ model Transfer {
   @@unique([companyId, number])
   @@unique([companyId, dispatchIdempotencyKey])
   @@index([companyId, status])
+  @@index([status, reservationExpiresAt])
   @@map("transfer")
 }
 
@@ -360,6 +365,7 @@ model TransferLine {
   companyId      String   @map("company_id")
   transferId     Int      @map("transfer_id")
   itemId         String   @map("item_id")
+  fromLocationId String? @map("from_location_id")
   // TODO: Uncomment when the StockGrade enum is added.
   grade       StockGrade  @default(GOOD)
   lengthMm       Int?     @map("length_mm")
@@ -369,12 +375,15 @@ model TransferLine {
   receivedPieces Int?     @map("received_pieces")
   shortfallQty   Decimal? @map("shortfall_qty") @db.Decimal(14, 3)
   shortReason    String?  @map("short_reason")
+  reservedQty Decimal? @map("reserved_qty") @db.Decimal(14, 3)
 
   company  Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
   transfer Transfer @relation(fields: [transferId, companyId], references: [id, companyId], onDelete: Restrict)
   item     Item     @relation(fields: [itemId, companyId], references: [id, companyId], onDelete: Restrict)
+  fromLocation Location? @relation("TransferLineFromLocation", fields: [fromLocationId, companyId], references: [id, companyId], onDelete: Restrict)
 
   @@index([companyId, transferId])
+  @@index([itemId, fromLocationId])
   @@map("transfer_line")
 }
 

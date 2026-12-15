@@ -59,7 +59,7 @@ export function createTransferRouter(deps: TransferRouterDeps): Router {
     ).catch(next);
   };
 
-  router.use(["/transfers", "/stock-requests"], requireAuth);
+  router.use(["/transfers", "/stock-requests", "/reservations", "/stock-availability"], requireAuth);
 
   router.post("/transfers", controller ? controller.dispatchTransfer : unavailable);
   router.get("/transfers", controller ? controller.listTransfers : unavailable);
@@ -73,6 +73,12 @@ export function createTransferRouter(deps: TransferRouterDeps): Router {
   router.post("/stock-requests", controller ? controller.createStockRequest : unavailable);
   router.get("/stock-requests", controller ? controller.listStockRequests : unavailable);
   router.post("/stock-requests/:id/fulfil", controller ? controller.fulfilStockRequest : unavailable);
+
+  router.post("/reservations", controller ? controller.createReservation : unavailable);
+  router.get("/reservations", controller ? controller.listReservations : unavailable);
+  router.get("/reservations/:id", controller ? controller.getReservation : unavailable);
+  router.post("/reservations/:id/release", controller ? controller.releaseReservation : unavailable);
+  router.get("/stock-availability", controller ? controller.getStockAvailability : unavailable);
 
   return router;
 }

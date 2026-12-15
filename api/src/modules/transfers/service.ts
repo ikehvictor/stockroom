@@ -23,6 +23,11 @@ import {
 
 import * as repo from "./repository.js";
 import type { Db, StockRequestStatus, TransferWithLines } from "./repository.js";
+import type {
+  AvailabilityQuery,
+  CreateReservationInput,
+  ListReservationsQuery,
+} from "./validator.js";
 
 /* -------------------------------------------------------------------------- */
 /* Error and input types (the validator imports these)                        */
@@ -289,30 +294,58 @@ async function loadItems(db: Db, companyId: string, itemIds: string[]): Promise<
   return new Map(items.map((i) => [i.id, i]));
 }
 
+
 async function findBlindTransfers(
   tx: Prisma.TransactionClient,
   actor: Actor,
-  transfers: readonly Pick<TransferWithLines, "id" | "fromSiteId" | "toSiteId" | "transitLocationId">[],
+  transfers: readonly Pick<
+    TransferWithLines,
+    "id" | "fromSiteId" | "toSiteId" | "transitLocationId"
+  >[],
 ): Promise<Set<number>> {
   if (transfers.length === 0) return new Set();
 
-  const scopes = await loadBlindScopes(tx, { companyId: actor.companyId, userId: actor.id });
+  const scopes = await loadBlindScopes(tx, {
+    companyId: actor.companyId,
+    userId: actor.id,
+  });
+
   if (scopes.length === 0) return new Set();
+
+  const transitLocationIds = transfers
+    .map((transfer) => transfer.transitLocationId)
+    .filter((id): id is string => id !== null);
 
   const [lines, transitLocations] = await Promise.all([
     tx.transferLine.findMany({
-      where: { companyId: actor.companyId, transferId: { in: transfers.map((transfer) => transfer.id) } },
-      select: { transferId: true, item: { select: { categoryId: true } } },
+      where: {
+        companyId: actor.companyId,
+        transferId: { in: transfers.map((transfer) => transfer.id) },
+      },
+      select: {
+        transferId: true,
+        item: { select: { categoryId: true } },
+      },
     }),
     tx.location.findMany({
-      where: { companyId: actor.companyId, id: { in: transfers.map((transfer) => transfer.transitLocationId) } },
+      where: {
+        companyId: actor.companyId,
+        id: { in: transitLocationIds },
+      },
       select: { id: true, siteId: true },
     }),
   ]);
-  const transitSiteByLocation = new Map(transitLocations.map((location) => [location.id, location.siteId]));
+
+  const transitSiteByLocation = new Map(
+    transitLocations.map((location) => [location.id, location.siteId]),
+  );
+
   const categoriesByTransfer = new Map<number, Set<string>>();
+
   for (const line of lines) {
-    const categories = categoriesByTransfer.get(line.transferId) ?? new Set<string>();
+    const categories =
+      categoriesByTransfer.get(line.transferId) ?? new Set<string>();
+
     categories.add(line.item.categoryId);
     categoriesByTransfer.set(line.transferId, categories);
   }
@@ -324,17 +357,27 @@ async function findBlindTransfers(
           const transferSites = [
             transfer.fromSiteId,
             transfer.toSiteId,
-            transitSiteByLocation.get(transfer.transitLocationId),
-          ];
+            transfer.transitLocationId
+              ? transitSiteByLocation.get(transfer.transitLocationId)
+              : undefined,
+          ].filter((id): id is string => id !== null && id !== undefined);
+
           if (!transferSites.includes(scope.siteId)) return false;
-          // Source locations are not stored per line, so hide all transfers at the site.
-          if (scope.locationId !== null || scope.categoryId === null) return true;
-          return categoriesByTransfer.get(transfer.id)?.has(scope.categoryId) ?? false;
+
+          if (scope.locationId !== null || scope.categoryId === null) {
+            return true;
+          }
+
+          return (
+            categoriesByTransfer.get(transfer.id)?.has(scope.categoryId) ??
+            false
+          );
         }),
       )
       .map((transfer) => transfer.id),
   );
 }
+
 
 function requiresYard(item: ItemWithUnits): boolean {
   const category = item.category.name.trim().toUpperCase();
@@ -662,10 +705,37 @@ export async function receiveTransfer(
 
   return withStockChanges(db, actor, onStockChanged, async (tx: Db) => {
     // A transfer that was never dispatched does not exist, so it is simply not found.
-    const transfer = await repo.findTransferById(tx, actor.companyId, transferId);
-    if (!transfer) throw notFound();
-    await assertAtSite(tx, actor, [transfer.toSiteId]);
-    assertStep("receive", transfer.status);
+    
+const transfer = await repo.findTransferById(
+  tx,
+  actor.companyId,
+  transferId,
+);
+
+if (!transfer) throw notFound();
+
+if (!transfer.toSiteId) {
+  throw new TransferError(
+    409,
+    "invalid_transfer_destination",
+    "This transfer has no destination site and cannot be received.",
+  );
+}
+
+if (!transfer.transitLocationId) {
+  throw new TransferError(
+    409,
+    "invalid_transit_location",
+    "This transfer has no transit location and cannot be received.",
+  );
+}
+
+const destinationSiteId = transfer.toSiteId;
+const transitLocationId = transfer.transitLocationId;
+
+await assertAtSite(tx, actor, [destinationSiteId]);
+assertStep("receive", transfer.status);
+
 
     // Every line of the transfer must be answered, exactly once.
     const answers = new Map(input.lines.map((l) => [l.lineId, l]));
@@ -731,8 +801,12 @@ export async function receiveTransfer(
       const cacheKey = answer.locationId ?? "";
       let toLocationId = locationCache.get(cacheKey);
       if (!toLocationId) {
-        toLocationId = await resolveLocation(tx, actor.companyId, transfer.toSiteId, answer.locationId);
-        locationCache.set(cacheKey, toLocationId);
+        toLocationId = await resolveLocation(
+  tx,
+  actor.companyId,
+  destinationSiteId,
+  answer.locationId,
+);
       }
 
       results.push({
@@ -779,24 +853,26 @@ export async function receiveTransfer(
     const ledgerLines: LedgerLine[] = results
       .filter((r) => r.receivedQty.gt(0) || (r.receivedPieces ?? 0) > 0)
       .flatMap((r) => [
-        {
-          itemId: r.line.itemId,
-          siteId: transitSite.id,
-          locationId: transfer.transitLocationId,
-          grade: r.line.grade,
-          lengthMm: r.line.lengthMm ?? 0,
-          qty: r.receivedQty.neg().toString(),
-          pieces: r.receivedPieces === undefined ? undefined : 0 - r.receivedPieces,
-        },
-        {
-          itemId: r.line.itemId,
-          siteId: transfer.toSiteId,
-          locationId: r.toLocationId,
-          grade: r.line.grade,
-          lengthMm: r.line.lengthMm ?? 0,
-          qty: r.receivedQty.toString(),
-          pieces: r.receivedPieces,
-        },
+      {
+  itemId: r.line.itemId,
+  siteId: transitSite.id,
+  locationId: transitLocationId,
+  grade: r.line.grade,
+  lengthMm: r.line.lengthMm ?? 0,
+  qty: r.receivedQty.neg().toString(),
+  pieces: r.receivedPieces === undefined
+    ? undefined
+    : 0 - r.receivedPieces,
+},
+{
+  itemId: r.line.itemId,
+  siteId: destinationSiteId,
+  locationId: r.toLocationId,
+  grade: r.line.grade,
+  lengthMm: r.line.lengthMm ?? 0,
+  qty: r.receivedQty.toString(),
+  pieces: r.receivedPieces,
+},
       ]);
     const changedEvents = ledgerLines.length > 0
       ? await post(tx, actor, {
@@ -816,6 +892,7 @@ export async function receiveTransfer(
 /* Close a short transfer (R20, rule 5)                                       */
 /* -------------------------------------------------------------------------- */
 
+
 export async function closeTransfer(
   db: PrismaClient,
   actor: Actor,
@@ -826,24 +903,70 @@ export async function closeTransfer(
   assertRole(actor, CLOSE_ROLES);
 
   return withStockChanges(db, actor, onStockChanged, async (tx) => {
-    const transfer = await repo.findTransferById(tx, actor.companyId, transferId);
+    const transfer = await repo.findTransferById(
+      tx,
+      actor.companyId,
+      transferId,
+    );
+
     if (!transfer) throw notFound();
-    await assertAtSite(tx, actor, [transfer.fromSiteId, transfer.toSiteId]);
+
+    if (!transfer.toSiteId) {
+      throw new TransferError(
+        409,
+        "invalid_transfer_destination",
+        "This transfer has no destination site and cannot be closed.",
+      );
+    }
+
+    if (!transfer.transitLocationId) {
+      throw new TransferError(
+        409,
+        "invalid_transit_location",
+        "This transfer has no transit location and cannot be closed.",
+      );
+    }
+
+    const transitLocationId = transfer.transitLocationId;
+
+    await assertAtSite(tx, actor, [
+      transfer.fromSiteId,
+      transfer.toSiteId,
+    ]);
+
     assertStep("close", transfer.status);
 
     const missing = transfer.lines
       .map((line: TransferLine) => ({
         line,
         qty: line.shortfallQty ?? ZERO,
-        pieces: line.pieces === null ? 0 : line.pieces - (line.receivedPieces ?? 0),
+        pieces:
+          line.pieces === null
+            ? 0
+            : line.pieces - (line.receivedPieces ?? 0),
       }))
-      .filter((m: { qty: typeof ZERO; pieces: number }) => m.qty.gt(0) || m.pieces > 0);
+      .filter(
+        (m: { qty: typeof ZERO; pieces: number }) =>
+          m.qty.gt(0) || m.pieces > 0,
+      );
 
     if (missing.length > 0 && !input.reasonCode) {
-      throw new TransferError(422, "reason_required", "Say why the missing quantity is written off");
+      throw new TransferError(
+        422,
+        "reason_required",
+        "Say why the missing quantity is written off",
+      );
     }
-    if (weightDiffers(transfer.weightOutKg, transfer.weightInKg) && !input.note) {
-      throw new TransferError(422, "supervisor_note_required", "A weight difference above 0.5 per cent needs a note from the yard supervisor (rule 5)");
+
+    if (
+      weightDiffers(transfer.weightOutKg, transfer.weightInKg) &&
+      !input.note
+    ) {
+      throw new TransferError(
+        422,
+        "supervisor_note_required",
+        "A weight difference above 0.5 per cent needs a note from the yard supervisor (rule 5)",
+      );
     }
 
     const closed = await repo.claimForClose(tx, {
@@ -851,16 +974,31 @@ export async function closeTransfer(
       id: transfer.id,
       supervisorNote: input.note,
     });
+
     if (!closed) {
-      throw new TransferError(409, "illegal_status_change", "This transfer was already closed");
+      throw new TransferError(
+        409,
+        "illegal_status_change",
+        "This transfer was already closed",
+      );
     }
 
     let changedEvents: StockChangedEvent[] = [];
+
     if (missing.length > 0) {
-      const transitSite = await repo.findTransitSite(tx, actor.companyId);
+      const transitSite = await repo.findTransitSite(
+        tx,
+        actor.companyId,
+      );
+
       if (!transitSite) {
-        throw new TransferError(409, "transit_site_missing", "This company has no active TRANSIT site");
+        throw new TransferError(
+          409,
+          "transit_site_missing",
+          "This company has no active TRANSIT site",
+        );
       }
+
       changedEvents = await post(tx, actor, {
         type: MovementType.TRANSFER_SHORT,
         reference: transfer.number,
@@ -870,19 +1008,33 @@ export async function closeTransfer(
         lines: missing.map((m) => ({
           itemId: m.line.itemId,
           siteId: transitSite.id,
-          locationId: transfer.transitLocationId,
+          locationId: transitLocationId,
           grade: m.line.grade,
           lengthMm: m.line.lengthMm ?? 0,
           qty: m.qty.neg().toString(),
-          pieces: m.line.pieces === null ? undefined : 0 - m.pieces,
+          pieces:
+            m.line.pieces === null
+              ? undefined
+              : 0 - m.pieces,
         })),
       });
     }
 
-    const updated = await repo.findTransferById(tx, actor.companyId, transfer.id);
-    return { value: toTransferView(updated!), changedEvents };
+    const updated = await repo.findTransferById(
+      tx,
+      actor.companyId,
+      transfer.id,
+    );
+
+    if (!updated) throw notFound();
+
+    return {
+      value: toTransferView(updated),
+      changedEvents,
+    };
   });
 }
+
 
 /* -------------------------------------------------------------------------- */
 /* Reading transfers, while preserving blind count scopes (R2, R24)           */
@@ -949,7 +1101,9 @@ export async function getTransferNote(db: PrismaClient, actor: Actor, transferId
     date: t.dispatchedAt,
     status: t.status,
     from: { code: t.fromSite.code, name: t.fromSite.name },
-    to: { code: t.toSite.code, name: t.toSite.name },
+    to: t.toSite
+  ? { code: t.toSite.code, name: t.toSite.name }
+  : null,
     truckNo: t.truckNo,
     driver: t.driver,
     weighbridgeSlipNo: t.slipNo,
@@ -1114,3 +1268,287 @@ export async function fulfilStockRequest(db: PrismaClient, actor: Actor, request
     return repo.findStockRequest(tx, actor.companyId, request.id);
   });
 }
+/* ========================================================================== */
+/* Reservation functions (part of the transfers module)                        */
+/*                                                                            */
+/* PASTE into transfers/service.ts. Merge the imports below into the ones      */
+/* already at the top of that file. ADAPT three things to what service.ts      */
+/* already does: the Actor type, how it opens a transaction (withCompany or    */
+/* prisma.$transaction), and the name it uses for the repository import.       */
+/* ========================================================================== */
+
+
+export const RESERVATION_DAYS = 15;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** ASSUMPTION: confirm permitted reservation roles against the BRD. */
+const RESERVE_ROLES: readonly UserRole[] = [
+  UserRole.ADMINISTRATOR,
+  UserRole.YARD_SUPERVISOR,
+];
+
+function assertCanReserve(actor: Actor) {
+  if (!RESERVE_ROLES.includes(actor.role)) {
+    throw new repo.StockError(
+      "FORBIDDEN",
+      403,
+      "Your role cannot create or release reservations.",
+    );
+  }
+}
+
+/** Adds a derived active flag. Expiry is represented by a timestamp. */
+function toView<T extends { status: string; reservationExpiresAt: Date | null }>(
+  t: T,
+  now: Date,
+) {
+  return {
+    ...t,
+    active:
+      t.status === "RESERVED" &&
+      t.reservationExpiresAt !== null &&
+      t.reservationExpiresAt > now,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Create reservation: hold yard stock for a project for 15 days              */
+/* -------------------------------------------------------------------------- */
+
+export async function createReservation(
+  prisma: PrismaClient,
+  actor: Actor,
+  input: CreateReservationInput,
+) {
+  assertCanReserve(actor);
+
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + RESERVATION_DAYS * DAY_MS);
+
+  return withCompany(prisma, actor.companyId, async (tx) => {
+    const yard = await loadSite(tx, actor.companyId, input.fromSiteId);
+
+ if (yard.kind !== SiteKind.YARD) {
+      throw new repo.StockError(
+        "NOT_A_YARD",
+        422,
+        "Reservations can only hold stock at a yard.",
+      );
+    }
+
+
+    await assertAtSite(tx, actor, [yard.id]);
+
+    const lines = [];
+
+    for (const l of input.lines) {
+      const location = await repo.findLocation(
+        tx,
+        actor.companyId,
+        yard.id,
+        l.fromLocationId,
+      );
+
+      if (!location) {
+        throw new repo.StockError(
+          "LOCATION_NOT_FOUND",
+          422,
+          "The selected stock location does not belong to this yard.",
+        );
+      }
+
+      lines.push({
+        ...l,
+        fromLocationId: location.id,
+        qty: new Prisma.Decimal(l.qty),
+        lengthMm: l.lengthMm ?? 0,
+      });
+    }
+
+    await repo.assertAvailable(
+      tx,
+      lines.map((l) => ({
+        key: {
+          companyId: actor.companyId,
+          itemId: l.itemId,
+          grade: l.grade,
+          lengthMm: l.lengthMm,
+          siteId: yard.id,
+          locationId: l.fromLocationId,
+        },
+        qty: l.qty,
+      })),
+      { now },
+    );
+
+    const created = await repo.insertReservation(tx, {
+      companyId: actor.companyId,
+      fromSiteId: yard.id,
+      projectId: input.projectId,
+      expiresAt,
+      lines,
+    });
+
+    return toView(created, now);
+  });
+}
+
+/* -------------------------------------------------------------------------- */
+/* Release reservation early                                                  */
+/* -------------------------------------------------------------------------- */
+
+export async function releaseReservation(
+  prisma: PrismaClient,
+  actor: Actor,
+  id: number,
+) {
+  assertCanReserve(actor);
+
+  const now = new Date();
+
+  return withCompany(prisma, actor.companyId, async (tx) => {
+    const existing = await repo.findReservation(tx, actor.companyId, id);
+
+    if (!existing) {
+      throw new repo.StockError(
+        "RESERVATION_NOT_FOUND",
+        404,
+        "Reservation not found.",
+      );
+    }
+
+    const released = await repo.expireReservationNow(
+      tx,
+      actor.companyId,
+      id,
+      now,
+    );
+
+    if (!released) {
+      throw new repo.StockError(
+        "RESERVATION_NOT_ACTIVE",
+        409,
+        "This reservation has already expired, been released, or been dispatched.",
+      );
+    }
+
+    const after = await repo.findReservation(tx, actor.companyId, id);
+
+    if (!after) {
+      throw new repo.StockError(
+        "RESERVATION_NOT_FOUND",
+        404,
+        "Reservation not found.",
+      );
+    }
+
+    return toView(after, now);
+  });
+}
+
+/* -------------------------------------------------------------------------- */
+/* List reservations                                                           */
+/* -------------------------------------------------------------------------- */
+
+export async function listReservations(
+  prisma: PrismaClient,
+  actor: Actor,
+  q: ListReservationsQuery,
+) {
+  const now = new Date();
+
+  return withCompany(prisma, actor.companyId, async (tx) => {
+    const rows = await repo.listReservations(tx, actor.companyId, {
+      ...q,
+      now,
+    });
+
+    return rows.map((r) => toView(r, now));
+  });
+}
+
+/* -------------------------------------------------------------------------- */
+/* Get one reservation                                                         */
+/* -------------------------------------------------------------------------- */
+
+export async function getReservation(
+  prisma: PrismaClient,
+  actor: Actor,
+  id: number,
+) {
+  const now = new Date();
+
+  return withCompany(prisma, actor.companyId, async (tx) => {
+    const r = await repo.findReservation(tx, actor.companyId, id);
+
+    if (!r) {
+      throw new repo.StockError(
+        "RESERVATION_NOT_FOUND",
+        404,
+        "Reservation not found.",
+      );
+    }
+
+    return toView(r, now);
+  });
+}
+
+/* -------------------------------------------------------------------------- */
+/* Read stock availability for one exact bucket                               */
+/* -------------------------------------------------------------------------- */
+
+
+export async function getStockAvailability(
+  prisma: PrismaClient,
+  actor: Actor,
+  q: AvailabilityQuery,
+) {
+  return withCompany(prisma, actor.companyId, async (tx) => {
+    const yard = await loadSite(
+      tx,
+      actor.companyId,
+      q.fromSiteId,
+    );
+
+    if (yard.kind !== SiteKind.YARD) {
+      throw new repo.StockError(
+        "NOT_A_YARD",
+        422,
+        "Reservation availability can only be checked at a yard.",
+      );
+    }
+
+    await assertAtSite(tx, actor, [yard.id]);
+
+    const location = await repo.findLocation(
+      tx,
+      actor.companyId,
+      yard.id,
+      q.locationId,
+    );
+
+    if (!location) {
+      throw new repo.StockError(
+        "LOCATION_NOT_FOUND",
+        422,
+        "The selected location does not belong to this yard.",
+      );
+    }
+
+    const a = await repo.getAvailability(tx, {
+      companyId: actor.companyId,
+      itemId: q.itemId,
+      grade: q.grade,
+      lengthMm: q.lengthMm ?? 0,
+      siteId: yard.id,
+      locationId: location.id,
+    });
+
+    return {
+      physical: a.physical.toString(),
+      reserved: a.reserved.toString(),
+      available: a.available.toString(),
+    };
+  });
+}
+
