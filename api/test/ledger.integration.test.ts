@@ -61,7 +61,7 @@ async function seedTenant(prefix: string): Promise<TenantFixture> {
   const company = await adminPrisma.company.create({
     data: { name: `${prefix}-Company-${suffix}`, active: true },
   });
-  const unitCode = `KG_${prefix}_${suffix.slice(0, 6)}`;
+  const unitCode = `KG_${prefix}_${suffix.slice(0, 6)}`.toUpperCase();
   await adminPrisma.unit.create({ data: { code: unitCode, name: "Kilogram" } });
 
   const category = await adminPrisma.category.create({
@@ -285,6 +285,36 @@ function makeTestApp(customAppPrisma: PrismaClient | null = appPrisma) {
       onStockChanged: (events) => {
         emittedEvents.push(...events);
       },
+    },
+    counts: {
+      prisma: customAppPrisma,
+      authenticate,
+    },
+    transfers: {
+      prisma: customAppPrisma,
+      authenticate,
+    },
+  });
+}
+
+async function createIntegrationItem(
+  tenant: TenantFixture,
+  options: { name: string; tracksPieces?: boolean; lengthMm?: number },
+) {
+  const baseItem = await adminPrisma.item.findUnique({ where: { id: tenant.itemAId } });
+  if (!baseItem) {
+    throw new Error(`Could not find base item for company ${tenant.companyId}`);
+  }
+  return adminPrisma.item.create({
+    data: {
+      companyId: tenant.companyId,
+      code: `IT-${randomUUID()}`,
+      name: options.name,
+      categoryId: baseItem.categoryId,
+      brandId: baseItem.brandId,
+      baseUnit: baseItem.baseUnit,
+      tracksPieces: options.tracksPieces ?? false,
+      lengthMm: options.lengthMm,
     },
   });
 }
@@ -782,36 +812,15 @@ describe("Module 3 – Stage 6 Authenticated Ledger & RLS Integration (PostgreSQ
       });
     expect([400, 403]).toContain(inactiveSiteRes.status);
 
-    // TRANSIT transfer preservation: aYard dispatches from yardSiteId -> transitSiteId; aMulti (a supervisor
-    // assigned to the showroom) receives transitSiteId -> showroomSiteId. Showroom staff may not receive transfers.
-    const dispatchRes = await request(app)
-      .post("/api/v1/movements")
-      .set("Authorization", `Bearer ${tokens.aYard}`)
-      .send({
-        type: MovementType.TRANSFER_OUT,
-        lines: [
-          { itemId: tenantA.itemAId, siteId: tenantA.yardSiteId, qty: "-10" },
-          { itemId: tenantA.itemAId, siteId: tenantA.transitSiteId, qty: "10" },
-        ],
-      });
-    expect(dispatchRes.status).toBe(201);
-
-    const transferInLines = [
-      { itemId: tenantA.itemAId, siteId: tenantA.transitSiteId, qty: "-10" },
-      { itemId: tenantA.itemAId, siteId: tenantA.showroomSiteId, qty: "10" },
-    ];
-    const staffReceiveRes = await request(app)
-      .post("/api/v1/movements")
-      .set("Authorization", `Bearer ${tokens.aShowroom}`)
-      .send({ type: MovementType.TRANSFER_IN, lines: transferInLines });
-    expect(staffReceiveRes.status).toBe(403);
-    expect(staffReceiveRes.body.error).toBe("role_not_authorized");
-
-    const receiveRes = await request(app)
-      .post("/api/v1/movements")
-      .set("Authorization", `Bearer ${tokens.aMulti}`)
-      .send({ type: MovementType.TRANSFER_IN, lines: transferInLines });
-    expect(receiveRes.status).toBe(201);
+    // Truck stock moves only through /transfers, so a transfer can't be faked or emptied from here.
+    for (const type of [MovementType.TRANSFER_OUT, MovementType.TRANSFER_IN, MovementType.TRANSFER_SHORT]) {
+      const direct = await request(app)
+        .post("/api/v1/movements")
+        .set("Authorization", `Bearer ${tokens.a1}`)
+        .send({ type, lines: [{ itemId: tenantA.itemAId, siteId: tenantA.transitSiteId, qty: "10" }] });
+      expect(direct.status).toBe(400);
+      expect(direct.body.error).toBe("transfer_via_transfers_only");
+    }
 
     // Issuing 20 SECONDS fails even though GOOD has plenty
     const overSeconds = await request(app)
@@ -1115,5 +1124,179 @@ describe("Module 3 – Stage 6 Authenticated Ledger & RLS Integration (PostgreSQ
     } finally {
       await deadAppPrisma.$disconnect();
     }
+  });
+
+  it("dispatches, receives a piece shortfall, then closes it against the real ledger", async () => {
+    const app = makeTestApp();
+    const item = await createIntegrationItem(tenantA, {
+      name: "TMT Integration Bar",
+      tracksPieces: true,
+      lengthMm: 6000,
+    });
+
+    const openingRes = await request(app)
+      .post("/api/v1/movements")
+      .set("Authorization", `Bearer ${tokens.a1}`)
+      .send({
+        type: MovementType.OPENING,
+        lines: [{
+          itemId: item.id,
+          siteId: tenantA.yardSiteId,
+          qty: "100",
+          pieces: 10,
+          lengthMm: 6000,
+        }],
+      });
+    expect(openingRes.status).toBe(201);
+
+    const dispatchRes = await request(app)
+      .post("/api/v1/transfers")
+      .set("Authorization", `Bearer ${tokens.aYard}`)
+      .send({
+        fromSiteId: tenantA.yardSiteId,
+        toSiteId: tenantA.showroomSiteId,
+        truckNo: "TEST-123",
+        driver: "Integration Test",
+        weightOutKg: "100",
+        lines: [{ itemId: item.id, unit: item.baseUnit, qty: "100", pieces: 10, lengthMm: 6000 }],
+      });
+    expect(dispatchRes.status).toBe(201);
+    const transferId = dispatchRes.body.id as number;
+    const lineId = dispatchRes.body.lines[0].id as number;
+
+    const receiveRes = await request(app)
+      .post(`/api/v1/transfers/${transferId}/receive`)
+      .set("Authorization", `Bearer ${tokens.aMulti}`)
+      .send({
+        weightInKg: "100",
+        lines: [{
+          lineId,
+          receivedQty: "100",
+          receivedPieces: 9,
+          reasonCode: "MISCOUNT",
+        }],
+      });
+    expect(receiveRes.status).toBe(200);
+    expect(receiveRes.body.status).toBe("SHORT_OPEN");
+    expect(receiveRes.body.lines[0]).toMatchObject({
+      inTransitQty: "0",
+      inTransitPieces: 1,
+    });
+
+    const shortTransitBalance = await adminPrisma.stockBalance.findFirst({
+      where: {
+        companyId: tenantA.companyId,
+        itemId: item.id,
+        siteId: tenantA.transitSiteId,
+        locationId: dispatchRes.body.transitLocationId as string,
+      },
+    });
+    expect(shortTransitBalance?.qty.toFixed()).toBe("0");
+    expect(shortTransitBalance?.pieces).toBe(1);
+
+    const closeRes = await request(app)
+      .post(`/api/v1/transfers/${transferId}/close`)
+      .set("Authorization", `Bearer ${tokens.aMulti}`)
+      .send({ reasonCode: "MISCOUNT" });
+    expect(closeRes.status).toBe(200);
+    expect(closeRes.body.status).toBe("CLOSED");
+    expect(closeRes.body.lines[0]).toMatchObject({
+      inTransitQty: "0",
+      inTransitPieces: 0,
+    });
+
+    const transitBalance = await adminPrisma.stockBalance.findFirst({
+      where: {
+        companyId: tenantA.companyId,
+        itemId: item.id,
+        siteId: tenantA.transitSiteId,
+        locationId: dispatchRes.body.transitLocationId as string,
+      },
+    });
+    expect(transitBalance?.qty.toFixed()).toBe("0");
+    expect(transitBalance?.pieces).toBe(0);
+
+    const showroomBalance = await adminPrisma.stockBalance.findFirst({
+      where: {
+        companyId: tenantA.companyId,
+        itemId: item.id,
+        siteId: tenantA.showroomSiteId,
+        locationId: tenantA.showroomMainLocId,
+      },
+    });
+    expect(showroomBalance?.qty.toFixed()).toBe("100");
+    expect(showroomBalance?.pieces).toBe(9);
+  });
+
+  it("posts only the saved count variance when stock changes after counting", async () => {
+    const app = makeTestApp();
+    const item = await createIntegrationItem(tenantA, { name: "Count Variance Integration Item" });
+
+    const openingRes = await request(app)
+      .post("/api/v1/movements")
+      .set("Authorization", `Bearer ${tokens.a1}`)
+      .send({
+        type: MovementType.OPENING,
+        lines: [{ itemId: item.id, siteId: tenantA.yardSiteId, qty: "100" }],
+      });
+    expect(openingRes.status).toBe(201);
+
+    const createCountRes = await request(app)
+      .post("/api/v1/counts")
+      .set("Authorization", `Bearer ${tokens.aYard}`)
+      .send({
+        siteId: tenantA.yardSiteId,
+        scope: "LOCATION",
+        locationId: tenantA.yardMainLocId,
+      });
+    expect(createCountRes.status).toBe(201);
+    const countId = createCountRes.body.id as string;
+
+    const addLinesRes = await request(app)
+      .post(`/api/v1/counts/${countId}/lines`)
+      .set("Authorization", `Bearer ${tokens.aYard}`)
+      .send({
+        lines: [{ itemId: item.id, locationId: tenantA.yardMainLocId, countedQty: "95" }],
+      });
+    expect(addLinesRes.status).toBe(201);
+
+    const laterReceiptRes = await request(app)
+      .post("/api/v1/movements")
+      .set("Authorization", `Bearer ${tokens.aYard}`)
+      .send({
+        type: MovementType.RECEIPT,
+        lines: [{ itemId: item.id, siteId: tenantA.yardSiteId, qty: "20" }],
+      });
+    expect(laterReceiptRes.status).toBe(201);
+
+    const submitRes = await request(app)
+      .post(`/api/v1/counts/${countId}/submit`)
+      .set("Authorization", `Bearer ${tokens.aYard}`)
+      .send({});
+    expect(submitRes.status).toBe(200);
+
+    const approveRes = await request(app)
+      .post(`/api/v1/counts/${countId}/approve`)
+      .set("Authorization", `Bearer ${tokens.a1}`)
+      .send({ reasonCode: "MISCOUNT" });
+    expect(approveRes.status).toBe(200);
+    expect(approveRes.body.status).toBe("POSTED");
+
+    const stockRes = await request(app)
+      .get(`/api/v1/stock?productId=${item.id}`)
+      .set("Authorization", `Bearer ${tokens.a1}`);
+    expect(stockRes.status).toBe(200);
+    expect(stockRes.body.available).toBe("115");
+
+    const adjustment = await adminPrisma.movement.findFirst({
+      where: {
+        companyId: tenantA.companyId,
+        type: MovementType.COUNT_ADJUST,
+        reference: `COUNT-${countId}`,
+      },
+      include: { lines: true },
+    });
+    expect(adjustment?.lines).toHaveLength(1);
+    expect(adjustment?.lines[0]?.qty.toFixed()).toBe("-5");
   });
 });

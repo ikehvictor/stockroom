@@ -129,6 +129,21 @@ const ReverseMovementBodySchema = z.object({
  * Append-only Stock Movement Ledger & Stock-on-Hand Express router.
  * Exposes NO PUT, PATCH, or DELETE routes for movements.
  */
+const TRANSFER_TYPES: ReadonlySet<MovementType> = new Set([
+  MovementType.TRANSFER_OUT,
+  MovementType.TRANSFER_IN,
+  MovementType.TRANSFER_SHORT,
+]);
+
+/** Transfers and counts build their own keys; a caller using one could make a real dispatch look already done. */
+const INTERNAL_KEY = /^(transfer|count-post):/i;
+
+function rejectInternalKey(key: string | undefined): void {
+  if (key && INTERNAL_KEY.test(key)) {
+    throw new LedgerValidationError("invalid_idempotency_key", "This Idempotency-Key is reserved");
+  }
+}
+
 export function createLedgerRouter(deps: LedgerRouterDeps): Router {
   const router = Router();
 
@@ -190,6 +205,23 @@ export function createLedgerRouter(deps: LedgerRouterDeps): Router {
       const auth = getAuthContext(res)!;
       const headerKey = req.header("Idempotency-Key")?.trim();
       const input = normalizeMovementBody(req.body, headerKey || undefined);
+      rejectInternalKey(input.idempotencyKey);
+
+      // Count adjustments are posted only by approving and posting a count (counts module).
+      if (input.type === MovementType.COUNT_ADJUST) {
+        throw new LedgerValidationError(
+          "count_adjust_via_counts_only",
+          "COUNT_ADJUST movements are posted only by approving and posting a count",
+        );
+      }
+      // Truck stock moves only through a transfer, which checks what was sent and received (R18 to R20).
+      if (TRANSFER_TYPES.has(input.type)) {
+        throw new LedgerValidationError(
+          "transfer_via_transfers_only",
+          `${input.type} movements are posted only by dispatching, receiving or closing a transfer`,
+        );
+      }
+
       const result = await postMovementWithRetry(deps.prisma!, auth, input);
 
       if (!result.replayed && result.changedEvents.length > 0 && deps.onStockChanged) {
@@ -245,6 +277,7 @@ export function createLedgerRouter(deps: LedgerRouterDeps): Router {
         return;
       }
       const headerKey = req.header("Idempotency-Key")?.trim();
+      rejectInternalKey(headerKey);
       const result = await runLedgerTransaction(deps.prisma!, auth.companyId, (tx) =>
         reverseMovement(tx, auth, req.params.id, {
           ...parsed.data,

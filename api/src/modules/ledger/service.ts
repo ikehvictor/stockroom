@@ -34,7 +34,9 @@ import {
   type StockChangedEvent,
   type StockOnHandResult,
   type StockQuery,
+  type StockReadOptions,
 } from "./types.js";
+import { isBucketBlinded, loadBlindScopes, type BlindScope } from "./count-scope.js";
 
 const movementWithLinesInclude = {
   lines: {
@@ -110,6 +112,29 @@ function isSiteAuthorizedForActor(
   if (site.kind === SiteKind.TRANSIT) return site.active;
   return site.active && allowedSites.has(site.id);
 }
+
+/** Movement-line filter matching every line inside a blind scope, or null when nothing is blind. */
+function blindLineFilter(scopes: readonly BlindScope[]): Prisma.MovementLineWhereInput | null {
+  const clauses: Prisma.MovementLineWhereInput[] = scopes.flatMap((s) => [
+    ...(s.locationId === null && s.categoryId === null ? [{ siteId: s.siteId }] : []),
+    ...(s.locationId ? [{ siteId: s.siteId, locationId: s.locationId }] : []),
+    ...(s.categoryId ? [{ siteId: s.siteId, item: { categoryId: s.categoryId } }] : []),
+  ]);
+  return clauses.length > 0 ? { OR: clauses } : null;
+}
+
+/**
+ * Movements that may change weight without bars, or bars without weight, on an item that
+ * tracks pieces: a delivery can arrive with bars missing but the weight complete, and a count
+ * records what was found. Every other movement must move both together, so a sale can never
+ * take all the bars and leave loose kilos behind (R28, acceptance 4).
+ */
+const SPLIT_WEIGHT_AND_PIECES: ReadonlySet<MovementType> = new Set([
+  MovementType.TRANSFER_IN,
+  MovementType.TRANSFER_SHORT,
+  MovementType.COUNT_ADJUST,
+  MovementType.REVERSAL,
+]);
 
 function isPrismaError(err: unknown, code: string): err is Prisma.PrismaClientKnownRequestError {
   return (
@@ -202,10 +227,16 @@ function validateAndNormalizeInput(rawInput: PostMovementInput): {
   const lines: ParsedLine[] = data.lines.map((line, index) => {
     const qty = parseExactDecimal(line.qty, {
       allowNegative: true,
-      allowZero: false,
+      allowZero: true,
       maxScale: 3,
       field: `lines[${index}].qty`,
     });
+    if (qty.isZero() && (line.pieces ?? 0) === 0) {
+      throw new LedgerValidationError(
+        "invalid_movement",
+        `lines[${index}] must change quantity or pieces`,
+      );
+    }
     const unitCost =
       line.unitCost === undefined
         ? null
@@ -364,7 +395,7 @@ export async function postMovement(
   const [items, sites] = await Promise.all([
     tx.item.findMany({
       where: { companyId: ctx.companyId, id: { in: itemIds } },
-      select: { id: true, tracksPieces: true, active: true },
+      select: { id: true, tracksPieces: true, active: true, categoryId: true },
     }),
     tx.site.findMany({
       where: { companyId: ctx.companyId, id: { in: siteIds } },
@@ -427,13 +458,26 @@ export async function postMovement(
         `Item ${line.itemId} does not track pieces`,
       );
     }
+    // Reversals repeat the original line exactly, so they are free of the piece checks.
+    if (item.tracksPieces && line.pieces === null && input.type !== MovementType.REVERSAL) {
+      throw new LedgerValidationError(
+        "pieces_required",
+        `Item ${line.itemId} is counted in pieces as well as weight, so pieces is required`,
+      );
+    }
     if (item.tracksPieces && line.pieces !== null) {
+      const mayDiffer = SPLIT_WEIGHT_AND_PIECES.has(input.type);
       const sameSign =
         (line.qty.isPositive() && line.pieces > 0) || (line.qty.isNegative() && line.pieces < 0);
-      if (!sameSign) {
+      const oneOnly = line.qty.isZero() !== (line.pieces === 0);
+      // A count can find more bars and less weight (or the reverse), and can be reversed.
+      const anySign = input.type === MovementType.COUNT_ADJUST || input.type === MovementType.REVERSAL;
+      if (!anySign && !sameSign && !(mayDiffer && oneOnly)) {
         throw new LedgerValidationError(
           "piece_quantity_mismatch",
-          "Piece count must match the sign of quantity and be non-zero",
+          mayDiffer
+            ? "Piece count must be zero or have the same sign as quantity"
+            : "Piece count must match the sign of quantity and be non-zero",
         );
       }
     }
@@ -542,18 +586,27 @@ export async function postMovement(
     const nextPieces = locked.pieces + bucket.deltaPieces;
 
     if (nextQty.isNegative() || nextPieces < 0) {
+      const blind = isBucketBlinded(await loadBlindScopes(tx, ctx), {
+        siteId: bucket.siteId,
+        locationId: bucket.locationId,
+        categoryId: itemById.get(bucket.itemId)!.categoryId,
+      });
       throw new InsufficientStockError({
         itemId: bucket.itemId,
         siteId: bucket.siteId,
         locationId: bucket.locationId,
         grade: bucket.grade,
         lengthMm: bucket.lengthMm,
-        available: currentQty.toFixed(),
+        available: blind ? null : currentQty.toFixed(),
         requested: bucket.deltaQty.neg().toFixed(),
       });
     }
 
-    if (locked.tracks_pieces && (nextPieces === 0) !== nextQty.isZero()) {
+    if (
+      locked.tracks_pieces &&
+      !SPLIT_WEIGHT_AND_PIECES.has(input.type) &&
+      (nextPieces === 0) !== nextQty.isZero()
+    ) {
       throw new LedgerValidationError(
         "piece_quantity_mismatch",
         "Weight and piece counts must reach zero together for piece-tracked items",
@@ -691,6 +744,17 @@ export async function reverseMovement(
   if (original.type === MovementType.REVERSAL) {
     throw new LedgerConflictError("cannot_reverse_reversal", "A reversal movement cannot itself be reversed");
   }
+  // Reversing one step would leave the transfer's own status and quantities wrong.
+  if (
+    original.type === MovementType.TRANSFER_OUT ||
+    original.type === MovementType.TRANSFER_IN ||
+    original.type === MovementType.TRANSFER_SHORT
+  ) {
+    throw new LedgerConflictError(
+      "cannot_reverse_transfer",
+      "A transfer cannot be reversed. Send the stock back with a new transfer, or correct it with a count",
+    );
+  }
 
   const existingReversal = await tx.movement.findUnique({
     where: { reversesId_companyId: { reversesId: original.id, companyId: ctx.companyId } },
@@ -730,16 +794,24 @@ export async function getStockOnHand(
   tx: Prisma.TransactionClient,
   ctx: AuthContext,
   query: StockQuery,
+  options: StockReadOptions = {},
 ): Promise<StockOnHandResult> {
   assertValidContext(ctx);
 
   const item = await tx.item.findUnique({
     where: { id_companyId: { id: query.productId, companyId: ctx.companyId } },
-    select: { id: true, code: true, name: true, baseUnit: true, tracksPieces: true },
+    select: { id: true, code: true, name: true, baseUnit: true, tracksPieces: true, categoryId: true },
   });
   if (!item) {
     throw new LedgerNotFoundError(`Item ${query.productId} not found`);
   }
+  const itemDto = {
+    id: item.id,
+    code: item.code,
+    name: item.name,
+    baseUnit: item.baseUnit,
+    tracksPieces: item.tracksPieces,
+  };
 
   if (query.siteId) {
     const targetSite = await tx.site.findUnique({
@@ -793,6 +865,7 @@ export async function getStockOnHand(
     ORDER BY "site_id", "location_id", "grade", "length_mm"
   `;
 
+  const blindScopes = options.skipCountBlinding ? [] : await loadBlindScopes(tx, ctx);
   const siteIds = [...new Set(rows.map((r) => r.site_id))];
   const locationIds = [...new Set(rows.map((r) => r.location_id))];
 
@@ -818,6 +891,7 @@ export async function getStockOnHand(
   let seconds = new Decimal(0);
   let scrap = new Decimal(0);
   let inTransit = new Decimal(0);
+  let hiddenBuckets = 0;
 
   const siteSummaries = new Map<
     string,
@@ -839,6 +913,17 @@ export async function getStockOnHand(
     const site = siteById.get(row.site_id);
     const location = locationById.get(row.location_id);
     if (!site || !location) continue;
+
+    if (
+      isBucketBlinded(blindScopes, {
+        siteId: row.site_id,
+        locationId: row.location_id,
+        categoryId: item.categoryId,
+      })
+    ) {
+      hiddenBuckets += 1;
+      continue;
+    }
 
     let siteAgg = siteSummaries.get(site.id);
     if (!siteAgg) {
@@ -899,13 +984,14 @@ export async function getStockOnHand(
   return {
     companyId: ctx.companyId,
     productId: item.id,
-    item,
+    item: itemDto,
     available: available.toFixed(),
     seconds: seconds.toFixed(),
     scrap: scrap.toFixed(),
     inTransit: inTransit.toFixed(),
     bySite,
     buckets,
+    hiddenBuckets,
   };
 }
 
@@ -948,7 +1034,10 @@ export async function listMovements(
   if (filter.itemId || filter.siteId) {
     lineFilters.push({ lines: { some: { itemId: filter.itemId, siteId: filter.siteId } } });
   }
-
+  const blindFilter = blindLineFilter(await loadBlindScopes(tx, ctx));
+  if (blindFilter) {
+    lineFilters.push({ NOT: { lines: { some: blindFilter } } });
+  }
   const rows = await tx.movement.findMany({
     where: {
       companyId: ctx.companyId,
@@ -975,7 +1064,6 @@ export async function getMovementById(
   if (!row) {
     throw new LedgerNotFoundError(`Movement ${movementId} not found`);
   }
-
   if (ctx.role !== UserRole.ADMINISTRATOR) {
     const allowedSites = new Set(ctx.allowedSiteIds ?? []);
     const lineSiteIds = [...new Set(row.lines.map((line) => line.siteId))];
@@ -995,6 +1083,16 @@ export async function getMovementById(
           `User is not authorized for site ${siteId}`,
         );
       }
+    }
+  }
+
+  const blindFilter = blindLineFilter(await loadBlindScopes(tx, ctx));
+  if (blindFilter) {
+    const hidden = await tx.movementLine.count({
+      where: { companyId: ctx.companyId, movementId: row.id, ...blindFilter },
+    });
+    if (hidden > 0) {
+      throw new LedgerNotFoundError(`Movement ${movementId} not found`);
     }
   }
 

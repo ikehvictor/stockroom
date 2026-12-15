@@ -122,7 +122,7 @@ Base units we will use: **kg** for steel (with pieces also tracked, R28), **metr
 |---|---|---|
 | `movement` | seq (`bigserial`), company_id, type, reference, idempotency_key, reason_code, note, user_id, approved_by, created_at, reverses_id | One business event. Never updated or deleted. Unique `(company_id, idempotency_key)` and unique `reverses_id`. Exact `ReasonCode` enum values are **OPEN** |
 | `movement_line` | company_id, movement_id, item_id, site_id, location_id, grade, length_mm, qty `numeric(18,3)`, pieces `integer`, unit_cost `numeric(14,4)` | Signed: positive in, negative out. `qty` is in the base unit. `unit_cost` is the cost per base unit carried with the stock. Whether tiles require lot/shade tracking here is **OPEN** (`D-011`) |
-| `stock_balance` | company_id, item_id, site_id, location_id, grade, length_mm, tracks_pieces, qty, pieces, cost_value, version | One row per bucket (section 4.1). Kept in step with the ledger in the same transaction. `CHECK (qty >= 0 AND pieces >= 0)` (R11) and `CHECK (NOT tracks_pieces OR (pieces = 0) = (qty = 0))`, with `tracks_pieces` copied from the item when the bucket is created. `cost_value` precision and tiles lot/shade bucket tracking are **OPEN** |
+| `stock_balance` | company_id, item_id, site_id, location_id, grade, length_mm, tracks_pieces, qty, pieces, cost_value, version | One row per bucket (section 4.1). Kept in step with the ledger in the same transaction. `CHECK (qty >= 0 AND pieces >= 0)` (R11), with `tracks_pieces` copied from the item when the bucket is created. Transfer shortfalls may temporarily leave weight-only or pieces-only stock in transit until close-out. `cost_value` precision and tiles lot/shade bucket tracking are **OPEN** |
 
 All bucket key columns are `NOT NULL` (grade defaults to `GOOD` and length to 0; `postMovement`
 fills in the site's `MAIN` location when none is given), so every bucket has exactly one row.
@@ -276,6 +276,12 @@ are serialised by the lock in step 3, their `seq` order is the order they were a
 scope show no figures to the counter on any screen or endpoint. `expected_qty` is taken from the
 balance **when each line is submitted** (that time is `counted_at`), not when the count starts, so sales made before that
 moment are already in it and do not show up as false differences.
+Transfers likewise continue through the Ledger during a count. A transfer completed before a count
+line is submitted is reflected in its expected balance; approval applies only the saved
+`counted − expected` variance, preserving subsequent transfer movements rather than replacing the
+live balance. Transfer read endpoints also suppress records that overlap the caller's blind count;
+dispatch and receipt remain available. For a location count, the whole transfer is hidden when it
+touches the counted site because source locations are not stored on transfer lines.
 
 **Seconds and scrap are never shown as available (R35, acceptance 2).** The stock service that
 backs `GET /api/v1/stock`, search results and the stock card applies one grade rule by role:
@@ -303,8 +309,14 @@ uses RATE from the file; rows with no rate load with cost 0 and are listed in th
   `n × (bucket kg ÷ bucket pieces)`, computed from the locked bucket, and issuing the last piece
   takes all the remaining kg. So weight and pieces always reach zero together. Issuing by kilo
   shows the nearest whole number of bars; after the user confirms (Q2), it posts that number of
-  pieces with their average weight, exactly as an issue by piece, so the CHECK always holds. Which weight is used when actual and standard differ is OP 1 / Q6; this
+  pieces with their average weight, exactly as an issue by piece. Which weight is used when actual and standard differ is OP 1 / Q6; this
   average-weight method is our default.
+- **Transfer shortfall exception:** a received line can be short in weight, pieces, or both. Its
+  remaining transit balance preserves each reported dimension independently, including zero weight
+  with missing pieces or positive weight with no missing pieces. Closing the shortfall removes the
+  remaining dimension(s) through `TRANSFER_SHORT`. The ledger therefore permits a movement line
+  with zero quantity only when it changes pieces, and does not require tracked weight and pieces to
+  reach zero simultaneously during the open-shortfall state.
 - **Cutting:** the bar's actual weight is split by length: every part except the last gets
   `bar_kg × part_length ÷ bar_length`, rounded **down** to 3 decimals, and the last part (the
   offcut, or the last cut piece when there is no offcut) gets the bar's weight minus the others.

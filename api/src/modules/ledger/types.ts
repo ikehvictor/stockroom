@@ -78,7 +78,7 @@ export class InsufficientStockError extends LedgerError {
     locationId: string;
     grade: StockGrade;
     lengthMm: number;
-    available: string;
+    available: string | null;
     requested: string;
   }) {
     super(409, "insufficient_stock", "Insufficient stock for outgoing movement", details);
@@ -249,7 +249,10 @@ export interface SiteStockSummaryDTO {
   seconds: string;
   scrap: string;
 }
-
+export interface StockReadOptions {
+  /** For server-side callers only (the counts module). Never set from a request. */
+  skipCountBlinding?: boolean;
+}
 export interface StockOnHandResult {
   companyId: string;
   productId: string;
@@ -259,6 +262,7 @@ export interface StockOnHandResult {
     name: string;
     baseUnit: string;
     tracksPieces: boolean;
+
   };
   available: string;
   seconds: string;
@@ -266,6 +270,8 @@ export interface StockOnHandResult {
   inTransit: string;
   bySite: SiteStockSummaryDTO[];
   buckets: StockBucketDTO[];
+    /** Buckets left out of this result because the caller has an open count over them (R24). Totals exclude them. */
+  hiddenBuckets: number;
 }
 
 export interface StockQuery {
