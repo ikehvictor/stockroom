@@ -393,6 +393,10 @@ async function post(db: Db, actor: Actor, input: PostMovementInput): Promise<Sto
       role: actor.role,
       allowedSiteIds: actor.allowedSiteIds,
     } satisfies AuthContext, input);
+    // Each step is posted once, after its own guard; a replay would mean no stock moved.
+    if (result.replayed) {
+      throw new TransferError(409, "already_posted", "The stock for this step was already recorded");
+    }
     return result.changedEvents;
   } catch (error) {
     if (error instanceof InsufficientStockError) {

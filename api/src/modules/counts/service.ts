@@ -8,6 +8,7 @@ import {
   type PrismaClient,
 } from "../../generated/prisma/client.js";
 import { withCompany } from "../../lib/with-company.js";
+import { isBucketBlinded, loadBlindScopes } from "../ledger/count-scope.js";
 import { getStockOnHand, postMovement } from "../ledger/service.js";
 import {
   LedgerError,
@@ -25,6 +26,7 @@ import {
   createOpenCount,
   findCountSummary,
   findItemsByIds,
+  findLineAdjustedSince,
   findLocationsAtSite,
   insertCountLines,
   listBlindLines,
@@ -32,6 +34,7 @@ import {
   listCounts as listCountRows,
   listLineRecords,
   lockCountById,
+  lockSiteCounts,
   markApprovedAndPosted,
   markPosted,
   markRejected,
@@ -309,7 +312,7 @@ function buildAdjustmentLines(
       grade: rec.grade,
       lengthMm: rec.lengthMm,
       qty: variance.qty.toFixed(),
-      pieces: rec.tracksPieces && variance.pieces ? variance.pieces : undefined,
+      pieces: rec.tracksPieces ? (variance.pieces ?? 0) : undefined,
     });
   }
   return lines;
@@ -335,6 +338,29 @@ function toReviewLine(rec: CountLineRecord): CountReviewLineDTO {
     requiresAdministrator: lineNeedsAdministrator(rec),
     countedAt: rec.countedAt ? rec.countedAt.toISOString() : null,
   };
+}
+
+/**
+ * A review shows the system figure, so someone still counting the same stock may not open or
+ * approve another person's count of it (R24).
+ */
+async function assertNotCountingSameStock(
+  tx: Parameters<typeof lockCountById>[0],
+  auth: AuthContext,
+  siteId: string,
+  records: readonly CountLineRecord[],
+): Promise<void> {
+  const scopes = await loadBlindScopes(tx, auth);
+  const blinded = records.some((r) =>
+    isBucketBlinded(scopes, { siteId, locationId: r.locationId, categoryId: r.categoryId }),
+  );
+  if (blinded) {
+    throw new CountError(
+      403,
+      "own_count_in_progress",
+      "You are counting the same stock. Your own count must be decided before you can review this one",
+    );
+  }
 }
 
 async function loadLocked(
@@ -476,6 +502,7 @@ export function createCountService(deps: CountServiceDeps) {
         }
 
         // Expected stock comes from the ledger, read in this same transaction.
+        await lockSiteCounts(tx, auth.companyId, count.site_id);
         const bucketsByItem = new Map<string, StockBucketDTO[]>();
         for (const itemId of itemIds) {
           try {
@@ -563,7 +590,9 @@ export function createCountService(deps: CountServiceDeps) {
         }
 
         requireApprover(auth, count.siteId);
-        const lines = (await listLineRecords(tx, auth.companyId, countId)).map(toReviewLine);
+        const records = await listLineRecords(tx, auth.companyId, countId);
+        await assertNotCountingSameStock(tx, auth, count.siteId, records);
+        const lines = records.map(toReviewLine);
         return {
           view: "review" as const,
           count,
@@ -625,8 +654,22 @@ export function createCountService(deps: CountServiceDeps) {
         }
         requireCountScopeTarget(count);
 
+        await lockSiteCounts(tx, auth.companyId, count.site_id);
         const records = await listLineRecords(tx, auth.companyId, countId);
+        await assertNotCountingSameStock(tx, auth, count.site_id, records);
         assertWithinApprovalLimit(auth.role, records);
+        const changed = records.filter((rec) => {
+          const variance = lineVariance(rec);
+          return !variance.qty.isZero() || (variance.pieces ?? 0) !== 0;
+        });
+        const adjusted = await findLineAdjustedSince(tx, auth.companyId, countId, changed);
+        if (adjusted) {
+          throw new CountError(
+            409,
+            "already_adjusted",
+            `Another count already corrected ${adjusted.itemCode} after it was counted here. Reject this count and count it again`,
+          );
+        }
         const movementLines = buildAdjustmentLines(records, count.site_id);
 
         let changedEvents: StockChangedEvent[] = [];
@@ -641,6 +684,9 @@ export function createCountService(deps: CountServiceDeps) {
               approvedBy: auth.userId,
               lines: movementLines,
             });
+            if (result.replayed) {
+              throw new CountError(409, "already_posted", "The adjustment for this count was already recorded");
+            }
             changedEvents = result.changedEvents;
           } catch (err) {
             throw asCountError(err);

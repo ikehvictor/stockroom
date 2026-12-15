@@ -60,6 +60,7 @@ export interface CountLineDTO {
 export interface CountLineRecord {
   id: string;
   itemId: string;
+  categoryId: string;
   itemCode: string;
   itemName: string;
   tracksPieces: boolean;
@@ -375,7 +376,7 @@ export async function listLineRecords(
       expectedPieces: true,
       countedPieces: true,
       countedAt: true,
-      item: { select: { code: true, name: true, tracksPieces: true } },
+      item: { select: { code: true, name: true, tracksPieces: true, categoryId: true } },
       location: { select: { code: true } },
     },
     orderBy: [{ countedAt: "asc" }, { id: "asc" }],
@@ -383,6 +384,7 @@ export async function listLineRecords(
   return rows.map((r) => ({
     id: r.id,
     itemId: r.itemId,
+    categoryId: r.item.categoryId,
     itemCode: r.item.code,
     itemName: r.item.name,
     tracksPieces: r.item.tracksPieces,
@@ -396,6 +398,61 @@ export async function listLineRecords(
     countedPieces: r.countedPieces,
     countedAt: r.countedAt,
   }));
+}
+
+/**
+ * Makes counting and approving at one site take turns until the transaction ends, so a line's
+ * expected figure can never be read while another count's adjustment is being posted.
+ */
+export async function lockSiteCounts(tx: Prisma.TransactionClient, companyId: string, siteId: string): Promise<void> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`count:${companyId}:${siteId}`}, 0))`;
+}
+
+/**
+ * The first of these lines whose stock was already adjusted by another count posted after the
+ * line was counted. Posting this line too would take the same difference off twice.
+ */
+export async function findLineAdjustedSince(
+  tx: Prisma.TransactionClient,
+  companyId: string,
+  countId: string,
+  records: readonly CountLineRecord[],
+): Promise<CountLineRecord | null> {
+  if (records.length === 0) return null;
+  const others = await tx.countLine.findMany({
+    where: {
+      companyId,
+      countId: { not: countId },
+      itemId: { in: [...new Set(records.map((r) => r.itemId))] },
+      locationId: { in: [...new Set(records.map((r) => r.locationId))] },
+      count: { status: CountStatus.POSTED, postedAt: { not: null } },
+    },
+    select: {
+      itemId: true,
+      locationId: true,
+      grade: true,
+      lengthMm: true,
+      expectedQty: true,
+      countedQty: true,
+      expectedPieces: true,
+      countedPieces: true,
+      count: { select: { postedAt: true } },
+    },
+  });
+  return (
+    records.find((r) =>
+      others.some(
+        (o) =>
+          o.itemId === r.itemId &&
+          o.locationId === r.locationId &&
+          o.grade === r.grade &&
+          lengthToInt(o.lengthMm) === r.lengthMm &&
+          r.countedAt !== null &&
+          o.count.postedAt! >= r.countedAt &&
+          (!o.expectedQty.equals(o.countedQty ?? 0) || (o.expectedPieces ?? 0) !== (o.countedPieces ?? 0)),
+      ),
+    ) ?? null
+  );
 }
 
 export async function countLinesByState(

@@ -196,6 +196,24 @@ describe("transfers and counts on a real database", () => {
     });
   });
 
+  describe("shared rules", () => {
+    it("refuses to reverse one step of a transfer, and keeps internal keys for itself", async () => {
+      const { yard, showroom } = fixture.companyA.sites;
+      const item = await stockedItem({ siteId: yard.id, qty: "10" });
+      await api(tokens.yard).post("/transfers", dispatchBody(item.id, yard.id, showroom.id, "4"));
+      const { body } = await api(tokens.admin).get(`/movements?itemId=${item.id}`);
+      const out = body.movements.find((m: { type: string }) => m.type === "TRANSFER_OUT");
+      const reversed = await api(tokens.admin).post(`/movements/${out.id}/reverse`);
+      expect(reversed.status).toBe(409);
+      expect(reversed.body.error).toBe("cannot_reverse_transfer");
+      const taken = await api(tokens.yard)
+        .post("/movements", { type: "ISSUE", reference: "SLIP-TEST", lines: [{ itemId: item.id, siteId: yard.id, qty: "-1" }] })
+        .set("Idempotency-Key", "transfer:999999:dispatch");
+      expect(taken.status).toBe(400);
+      expect(taken.body.error).toBe("invalid_idempotency_key");
+    });
+  });
+
   describe("steel: weight and bars stay together (R28, acceptance 4)", () => {
     it("refuses a sale that takes every bar but leaves kilos, or takes kilos with no bars", async () => {
       const { yard } = fixture.companyA.sites;
@@ -274,6 +292,56 @@ describe("transfers and counts on a real database", () => {
         const stock = await api(tokens.admin).get(`/stock?productId=${item.id}`);
         expect(stock.body.available).toBe(c.counted);
       }
+    });
+
+    it("applies a difference once when two counts overlap", async () => {
+      const { yard } = fixture.companyA.sites;
+      const item = await stockedItem({ siteId: yard.id, qty: "100" });
+      const first = await submittedCount(item.id, yard.mainLocationId, yard.id, "90");
+      const second = await submittedCount(item.id, yard.mainLocationId, yard.id, "90");
+      await first.submit();
+      await second.submit();
+      const results = await Promise.all(
+        [first, second].map((c) => api(tokens.admin).post(`/counts/${c.id}/approve`)),
+      );
+      expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+      const refused = results.find((r) => r.status === 409)!;
+      expect(refused.body.error).toBe("already_adjusted");
+      const stock = await api(tokens.admin).get(`/stock?productId=${item.id}`);
+      expect(stock.body.available).toBe("90");
+      for (const c of [first, second]) await api(tokens.admin).post(`/counts/${c.id}/reject`, { reason: "Test only" });
+    });
+
+    it("keeps a counter from reading the system figure in someone else's count (R24)", async () => {
+      const { yard } = fixture.companyA.sites;
+      const manager = await yardManager();
+      const item = await stockedItem({ siteId: yard.id, qty: "50" });
+      const count = await submittedCount(item.id, yard.mainLocationId, yard.id, "50");
+      await count.submit();
+      expect((await api(manager).get(`/counts/${count.id}`)).body.view).toBe("review");
+      const own = await api(manager).post("/counts", { siteId: yard.id, scope: "LOCATION", locationId: yard.mainLocationId });
+      expect(own.status).toBe(201);
+      for (const res of [
+        await api(manager).get(`/counts/${count.id}`),
+        await api(manager).post(`/counts/${count.id}/approve`),
+      ]) {
+        expect(res.status).toBe(403);
+        expect(res.body.error).toBe("own_count_in_progress");
+      }
+      expect((await api(tokens.admin).post(`/counts/${count.id}/approve`)).status).toBe(200);
+    });
+
+    it("can reverse a count that found fewer bars but more weight", async () => {
+      const { yard } = fixture.companyA.sites;
+      const item = await stockedItem({ siteId: yard.id, qty: "100", pieces: 10 });
+      const count = await submittedCount(item.id, yard.mainLocationId, yard.id, "105", 8);
+      await count.submit();
+      expect((await api(tokens.admin).post(`/counts/${count.id}/approve`)).status).toBe(200);
+      const { body } = await api(tokens.admin).get(`/movements?itemId=${item.id}`);
+      const adjust = body.movements.find((m: { type: string }) => m.type === "COUNT_ADJUST");
+      const reversed = await api(tokens.admin).post(`/movements/${adjust.id}/reverse`);
+      expect(reversed.status, JSON.stringify(reversed.body)).toBe(201);
+      expect((await api(tokens.admin).get(`/stock?productId=${item.id}`)).body.available).toBe("100");
     });
 
     it("never lets the counter approve their own count, or Purchase and Viewer count", async () => {

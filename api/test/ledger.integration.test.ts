@@ -812,36 +812,15 @@ describe("Module 3 – Stage 6 Authenticated Ledger & RLS Integration (PostgreSQ
       });
     expect([400, 403]).toContain(inactiveSiteRes.status);
 
-    // TRANSIT transfer preservation: aYard dispatches from yardSiteId -> transitSiteId; aMulti (a supervisor
-    // assigned to the showroom) receives transitSiteId -> showroomSiteId. Showroom staff may not receive transfers.
-    const dispatchRes = await request(app)
-      .post("/api/v1/movements")
-      .set("Authorization", `Bearer ${tokens.aYard}`)
-      .send({
-        type: MovementType.TRANSFER_OUT,
-        lines: [
-          { itemId: tenantA.itemAId, siteId: tenantA.yardSiteId, qty: "-10" },
-          { itemId: tenantA.itemAId, siteId: tenantA.transitSiteId, qty: "10" },
-        ],
-      });
-    expect(dispatchRes.status).toBe(201);
-
-    const transferInLines = [
-      { itemId: tenantA.itemAId, siteId: tenantA.transitSiteId, qty: "-10" },
-      { itemId: tenantA.itemAId, siteId: tenantA.showroomSiteId, qty: "10" },
-    ];
-    const staffReceiveRes = await request(app)
-      .post("/api/v1/movements")
-      .set("Authorization", `Bearer ${tokens.aShowroom}`)
-      .send({ type: MovementType.TRANSFER_IN, lines: transferInLines });
-    expect(staffReceiveRes.status).toBe(403);
-    expect(staffReceiveRes.body.error).toBe("role_not_authorized");
-
-    const receiveRes = await request(app)
-      .post("/api/v1/movements")
-      .set("Authorization", `Bearer ${tokens.aMulti}`)
-      .send({ type: MovementType.TRANSFER_IN, lines: transferInLines });
-    expect(receiveRes.status).toBe(201);
+    // Truck stock moves only through /transfers, so a transfer can't be faked or emptied from here.
+    for (const type of [MovementType.TRANSFER_OUT, MovementType.TRANSFER_IN, MovementType.TRANSFER_SHORT]) {
+      const direct = await request(app)
+        .post("/api/v1/movements")
+        .set("Authorization", `Bearer ${tokens.a1}`)
+        .send({ type, lines: [{ itemId: tenantA.itemAId, siteId: tenantA.transitSiteId, qty: "10" }] });
+      expect(direct.status).toBe(400);
+      expect(direct.body.error).toBe("transfer_via_transfers_only");
+    }
 
     // Issuing 20 SECONDS fails even though GOOD has plenty
     const overSeconds = await request(app)

@@ -15,12 +15,14 @@ const mocks = vi.hoisted(() => ({
   createOpenCount: vi.fn(),
   findCountSummary: vi.fn(),
   findItemsByIds: vi.fn(),
+  findLineAdjustedSince: vi.fn(async () => null),
   findLocationsAtSite: vi.fn(),
   insertCountLines: vi.fn(),
   listBlindLines: vi.fn(),
   listCountLineKeys: vi.fn(),
   listCounts: vi.fn(),
   lockCountById: vi.fn(),
+  lockSiteCounts: vi.fn(async () => undefined),
   listLineRecords: vi.fn(),
   markApprovedAndPosted: vi.fn(),
   markPosted: vi.fn(),
@@ -38,6 +40,7 @@ vi.mock("../src/modules/counts/repository.js", () => ({
   createOpenCount: mocks.createOpenCount,
   findCountSummary: mocks.findCountSummary,
   findItemsByIds: mocks.findItemsByIds,
+  findLineAdjustedSince: mocks.findLineAdjustedSince,
   findLocationsAtSite: mocks.findLocationsAtSite,
   insertCountLines: mocks.insertCountLines,
   listBlindLines: mocks.listBlindLines,
@@ -45,6 +48,7 @@ vi.mock("../src/modules/counts/repository.js", () => ({
   listCounts: mocks.listCounts,
   listLineRecords: mocks.listLineRecords,
   lockCountById: mocks.lockCountById,
+  lockSiteCounts: mocks.lockSiteCounts,
   markApprovedAndPosted: mocks.markApprovedAndPosted,
   markPosted: mocks.markPosted,
   markRejected: mocks.markRejected,
@@ -63,6 +67,7 @@ describe("approveCount", () => {
   const tx = {
     $queryRaw: vi.fn(),
     location: { findFirst: locationFindFirst },
+    count: { findMany: vi.fn(async () => []) },
   } as unknown as Prisma.TransactionClient;
   const appPrisma = { $transaction: vi.fn() } as unknown as PrismaClient;
   const auth = {

@@ -458,13 +458,21 @@ export async function postMovement(
         `Item ${line.itemId} does not track pieces`,
       );
     }
+    // Reversals repeat the original line exactly, so they are free of the piece checks.
+    if (item.tracksPieces && line.pieces === null && input.type !== MovementType.REVERSAL) {
+      throw new LedgerValidationError(
+        "pieces_required",
+        `Item ${line.itemId} is counted in pieces as well as weight, so pieces is required`,
+      );
+    }
     if (item.tracksPieces && line.pieces !== null) {
       const mayDiffer = SPLIT_WEIGHT_AND_PIECES.has(input.type);
       const sameSign =
         (line.qty.isPositive() && line.pieces > 0) || (line.qty.isNegative() && line.pieces < 0);
       const oneOnly = line.qty.isZero() !== (line.pieces === 0);
-      // A count can find more bars and less weight (or the reverse), so it is free of both checks.
-      if (input.type !== MovementType.COUNT_ADJUST && !sameSign && !(mayDiffer && oneOnly)) {
+      // A count can find more bars and less weight (or the reverse), and can be reversed.
+      const anySign = input.type === MovementType.COUNT_ADJUST || input.type === MovementType.REVERSAL;
+      if (!anySign && !sameSign && !(mayDiffer && oneOnly)) {
         throw new LedgerValidationError(
           "piece_quantity_mismatch",
           mayDiffer
@@ -735,6 +743,17 @@ export async function reverseMovement(
   }
   if (original.type === MovementType.REVERSAL) {
     throw new LedgerConflictError("cannot_reverse_reversal", "A reversal movement cannot itself be reversed");
+  }
+  // Reversing one step would leave the transfer's own status and quantities wrong.
+  if (
+    original.type === MovementType.TRANSFER_OUT ||
+    original.type === MovementType.TRANSFER_IN ||
+    original.type === MovementType.TRANSFER_SHORT
+  ) {
+    throw new LedgerConflictError(
+      "cannot_reverse_transfer",
+      "A transfer cannot be reversed. Send the stock back with a new transfer, or correct it with a count",
+    );
   }
 
   const existingReversal = await tx.movement.findUnique({
