@@ -27,6 +27,7 @@ import type {
   AvailabilityQuery,
   CreateReservationInput,
   ListReservationsQuery,
+  DispatchTransferInput
 } from "./validator.js";
 
 /* -------------------------------------------------------------------------- */
@@ -57,22 +58,13 @@ export interface Actor {
 
 export interface DispatchLineInput {
   itemId: string;
+  reservationLineId?: number;
   unit: string;
   qty: string | number;
   pieces?: number;
   grade?: StockGrade;
   lengthMm?: number;
   locationId?: string;
-}
-
-export interface DispatchTransferInput {
-  fromSiteId: string;
-  toSiteId: string;
-  truckNo: string;
-  driver: string;
-  slipNo?: string;
-  weightOutKg?: string | number;
-  lines: DispatchLineInput[];
 }
 
 export interface ReceiveLineInput {
@@ -521,6 +513,7 @@ export function toTransferView(transfer: TransferWithLines): TransferView {
 
 interface PreparedLine {
   itemId: string;
+  reservationLineId?: number;
   grade: StockGrade;
   lengthMm?: number;
   qty: Prisma.Decimal;
@@ -558,6 +551,34 @@ export async function dispatchTransfer(
     const from = await loadSite(tx, actor.companyId, input.fromSiteId);
     const to = await loadSite(tx, actor.companyId, input.toSiteId);
     await assertAtSite(tx, actor, [from.id]);
+    
+let reservation: Awaited<
+  ReturnType<typeof repo.findReservation>
+> = null;
+
+if (input.reservationId !== undefined) {
+  reservation = await repo.findReservation(
+    tx,
+    actor.companyId,
+    input.reservationId,
+  );
+
+  if (!reservation) {
+    throw new TransferError(
+      409,
+      "reservation_not_found",
+      "Reservation does not exist, is expired, or is no longer active",
+    );
+  }
+
+  if (reservation.fromSiteId !== from.id) {
+    throw new TransferError(
+      422,
+      "reservation_site_mismatch",
+      "Reservation does not belong to the dispatch source yard",
+    );
+  }
+}
 
     if (from.kind === SiteKind.TRANSIT || to.kind === SiteKind.TRANSIT) {
       throw new TransferError(422, "invalid_site_kind", "A transfer cannot start or end at the transit site");
@@ -600,9 +621,54 @@ export async function dispatchTransfer(
         fromLocationId = await resolveLocation(tx, actor.companyId, from.id, line.locationId);
         locationCache.set(cacheKey, fromLocationId);
       }
+      
+if (reservation) {
+  if (line.reservationLineId === undefined) {
+    throw new TransferError(
+      422,
+      "reservation_line_required",
+      "Every dispatch line must reference a reservation line",
+    );
+  }
 
+  const reservationLine = await repo.findReservationLine(
+    tx,
+    actor.companyId,
+    reservation.id,
+    line.reservationLineId,
+  );
+
+  if (!reservationLine) {
+    throw new TransferError(
+      409,
+      "reservation_line_not_found",
+      "Reservation line does not belong to the specified reservation",
+    );
+  }
+
+  if (
+    reservationLine.itemId !== line.itemId ||
+    reservationLine.fromLocationId !== fromLocationId ||
+    reservationLine.grade !== (line.grade ?? StockGrade.GOOD) ||
+    (reservationLine.lengthMm ?? 0) !== (line.lengthMm ?? 0)
+  ) {
+    throw new TransferError(
+      422,
+      "reservation_line_mismatch",
+      "Dispatch line does not match its reservation line",
+    );
+  }
+
+  await repo.consumeReservedQty(
+    tx,
+    actor.companyId,
+    reservationLine.id,
+    converted.qty,
+  );
+}
       prepared.push({
         itemId: line.itemId,
+        reservationLineId: line.reservationLineId,
         grade: line.grade ?? "GOOD",
         lengthMm: line.lengthMm,
         qty: converted.qty,
@@ -638,6 +704,7 @@ export async function dispatchTransfer(
         lengthMm: p.lengthMm,
         qty: p.qty,
         pieces: p.pieces,
+        reservationLineId: p.reservationLineId,
       })),
     });
 
@@ -1282,20 +1349,20 @@ export const RESERVATION_DAYS = 15;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** ASSUMPTION: confirm permitted reservation roles against the BRD. */
-const RESERVE_ROLES: readonly UserRole[] = [
-  UserRole.ADMINISTRATOR,
-  UserRole.YARD_SUPERVISOR,
-];
+//const RESERVE_ROLES: readonly UserRole[] = [
+ // UserRole.ADMINISTRATOR,
+ // UserRole.YARD_SUPERVISOR,
+//];
 
-function assertCanReserve(actor: Actor) {
-  if (!RESERVE_ROLES.includes(actor.role)) {
-    throw new repo.StockError(
-      "FORBIDDEN",
-      403,
-      "Your role cannot create or release reservations.",
-    );
-  }
-}
+//function assertCanReserve(actor: Actor) {
+ // if (!RESERVE_ROLES.includes(actor.role)) {
+ //   throw new repo.StockError(
+   //   "FORBIDDEN",
+   //   403,
+   //   "Your role cannot create or release reservations.",
+   // );
+ // }
+//}
 
 /** Adds a derived active flag. Expiry is represented by a timestamp. */
 function toView<T extends { status: string; reservationExpiresAt: Date | null }>(
@@ -1320,7 +1387,7 @@ export async function createReservation(
   actor: Actor,
   input: CreateReservationInput,
 ) {
-  assertCanReserve(actor);
+  //assertCanReserve(actor);
 
   const now = new Date();
   const expiresAt = new Date(now.getTime() + RESERVATION_DAYS * DAY_MS);
@@ -1402,7 +1469,7 @@ export async function releaseReservation(
   actor: Actor,
   id: number,
 ) {
-  assertCanReserve(actor);
+  //assertCanReserve(actor);
 
   const now = new Date();
 
@@ -1416,6 +1483,7 @@ export async function releaseReservation(
         "Reservation not found.",
       );
     }
+    await assertAtSite(tx, actor, [existing.fromSiteId]);
 
     const released = await repo.expireReservationNow(
       tx,
@@ -1432,7 +1500,11 @@ export async function releaseReservation(
       );
     }
 
-    const after = await repo.findReservation(tx, actor.companyId, id);
+    const after = await repo.findReservationById(
+  tx,
+  actor.companyId,
+  id,
+);
 
     if (!after) {
       throw new repo.StockError(
@@ -1458,15 +1530,34 @@ export async function listReservations(
   const now = new Date();
 
   return withCompany(prisma, actor.companyId, async (tx) => {
+    const siteIds =
+      actor.role === UserRole.ADMINISTRATOR
+        ? undefined
+        : (
+            await tx.userSite.findMany({
+              where: {
+                companyId: actor.companyId,
+                userId: actor.id,
+                site: {
+                  companyId: actor.companyId,
+                  active: true,
+                },
+              },
+              select: {
+                siteId: true,
+              },
+            })
+          ).map((row) => row.siteId);
+
     const rows = await repo.listReservations(tx, actor.companyId, {
       ...q,
+      siteIds,
       now,
     });
 
     return rows.map((r) => toView(r, now));
   });
 }
-
 /* -------------------------------------------------------------------------- */
 /* Get one reservation                                                         */
 /* -------------------------------------------------------------------------- */
@@ -1488,6 +1579,7 @@ export async function getReservation(
         "Reservation not found.",
       );
     }
+    await assertAtSite(tx, actor, [r.fromSiteId]);
 
     return toView(r, now);
   });
@@ -1551,4 +1643,3 @@ export async function getStockAvailability(
     };
   });
 }
-

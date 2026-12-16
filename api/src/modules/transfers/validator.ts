@@ -5,7 +5,6 @@ import {
   TransferError,
   type CloseTransferInput,
   type CreateStockRequestInput,
-  type DispatchTransferInput,
   type InTransitQuery,
   type ListStockRequestsInput,
   type ListTransfersInput,
@@ -50,6 +49,7 @@ const nonNegativeQtySchema = z.union([z.string().trim().min(1), z.number().min(0
 const DispatchLineSchema = z
   .object({
     itemId: idSchema,
+    reservationLineId: z.number().int().positive().optional(),
     unit: unitSchema, // any unit the item allows (R27); service converts to the base unit
     qty: positiveQtySchema,
     pieces: z.number().int().min(1).optional(), // required for steel (R28); service checks
@@ -58,35 +58,47 @@ const DispatchLineSchema = z
     locationId: idSchema.optional(), // source location; service defaults to MAIN
   })
   .strict();
+  export type DispatchLineInput = z.infer<typeof DispatchLineSchema>;
 
 const DispatchTransferSchema = z
   .object({
     fromSiteId: idSchema,
     toSiteId: idSchema,
+    reservationId: z.number().int().positive().optional(),
     truckNo: z.string().trim().toUpperCase().min(3).max(20),
     driver: textSchema(80),
-    slipNo: textSchema(40).optional(), // weighbridge slip (R17)
-    weightOutKg: positiveQtySchema.optional(), // R30, steel on a weighed truck
+    slipNo: textSchema(40).optional(),
+    weightOutKg: positiveQtySchema.optional(),
     lines: z.array(DispatchLineSchema).min(1).max(MAX_LINES_PER_REQUEST),
   })
-  .strict()
-  .superRefine((value, ctx) => {
-    if (value.fromSiteId === value.toSiteId) {
-      ctx.addIssue({ code: "custom", path: ["toSiteId"], message: "From and to site must be different" });
+  .superRefine((data, ctx) => {
+    const hasReservationLines = data.lines.some(
+      (line) => line.reservationLineId !== undefined,
+    );
+
+    const hasNormalLines = data.lines.some(
+      (line) => line.reservationLineId === undefined,
+    );
+
+    if (data.reservationId === undefined && hasReservationLines) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["reservationId"],
+        message: "reservationId is required when reservationLineId is provided",
+      });
     }
-    const seen = new Set<string>();
-    value.lines.forEach((line, index) => {
-      const key = [line.itemId, line.grade ?? StockGrade.GOOD, line.lengthMm ?? 0, line.locationId ?? ""].join("|");
-      if (seen.has(key)) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["lines", index, "itemId"],
-          message: "Same item, grade, length and location appears twice",
-        });
-      }
-      seen.add(key);
-    });
-  });
+
+    if (data.reservationId !== undefined && hasNormalLines) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["lines"],
+        message: "All dispatch lines must reference reservation lines when reservationId is provided",
+      });
+    }
+  })
+  .strict();
+
+export type DispatchTransferInput = z.infer<typeof DispatchTransferSchema>;
 
 const ReceiveLineSchema = z
   .object({

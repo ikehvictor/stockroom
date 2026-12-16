@@ -74,11 +74,11 @@ export function createTransferRouter(deps: TransferRouterDeps): Router {
   router.get("/stock-requests", controller ? controller.listStockRequests : unavailable);
   router.post("/stock-requests/:id/fulfil", controller ? controller.fulfilStockRequest : unavailable);
 
-  router.post("/reservations", controller ? controller.createReservation : unavailable);
-  router.get("/reservations", controller ? controller.listReservations : unavailable);
-  router.get("/reservations/:id", controller ? controller.getReservation : unavailable);
-  router.post("/reservations/:id/release", controller ? controller.releaseReservation : unavailable);
-  router.get("/stock-availability", controller ? controller.getStockAvailability : unavailable);
+  router.post("/reservations", controller?.createReservation ?? unavailable);
+router.get("/reservations", controller?.listReservations ?? unavailable);
+router.get("/reservations/:id", controller?.getReservation ?? unavailable);
+router.post("/reservations/:id/release", controller?.releaseReservation ?? unavailable);
+router.get("/stock-availability", controller?.getStockAvailability ?? unavailable);
 
   return router;
 }

@@ -92,6 +92,7 @@ export interface CreateTransferLineData {
   lengthMm?: number;
   qty: DecimalInput; // base unit, already converted by the service
   pieces?: number;
+  reservationLineId?: number | null;
 }
 
 export interface CreateTransferData {
@@ -135,6 +136,7 @@ export function createTransfer(db: Db, data: CreateTransferData): Promise<Transf
           lengthMm: line.lengthMm,
           qty: line.qty,
           pieces: line.pieces,
+          reservationLineId: line.reservationLineId,
         })),
       },
     },
@@ -633,7 +635,28 @@ export function findLocations(
 }
 
 /** Find one reservation belonging to this company. */
+
 export function findReservation(
+  tx: Tx,
+  companyId: string,
+  id: number,
+) {
+  return tx.transfer.findFirst({
+    where: {
+      id,
+      companyId,
+      status: TransferStatus.RESERVED,
+      reservationExpiresAt: {
+        gt: new Date(),
+      },
+    },
+    include: {
+      lines: orderLinesById,
+    },
+  });
+}
+
+export function findReservationById(
   tx: Tx,
   companyId: string,
   id: number,
@@ -650,6 +673,59 @@ export function findReservation(
   });
 }
 
+
+export function findReservationLine(
+  tx: Tx,
+  companyId: string,
+  reservationId: number,
+  reservationLineId: number,
+) {
+  return tx.transferLine.findFirst({
+    where: {
+      id: reservationLineId,
+      companyId,
+      transferId: reservationId,
+    },
+  });
+}
+
+export async function consumeReservedQty(
+  tx: Tx,
+  companyId: string,
+  reservationLineId: number,
+  qty: Dec,
+): Promise<void> {
+  const result = await tx.transferLine.updateMany({
+    where: {
+      id: reservationLineId,
+      companyId,
+      reservedQty: {
+        gte: qty,
+      },
+      transfer: {
+        companyId,
+        status: TransferStatus.RESERVED,
+        reservationExpiresAt: {
+          gt: new Date(),
+        },
+      },
+    },
+    data: {
+      reservedQty: {
+        decrement: qty,
+      },
+    },
+  });
+
+  if (result.count !== 1) {
+    throw new StockError(
+      "reservation_insufficient",
+      409,
+      "Reservation is expired, unavailable, or has insufficient remaining quantity",
+    );
+  }
+}
+
 export interface NewReservation {
   companyId: string;
   fromSiteId: string;
@@ -664,6 +740,7 @@ export interface NewReservation {
     pieces: number | null;
   }>;
 }
+
 
 /**
  * Creates a reservation using Transfer and TransferLine.
@@ -738,6 +815,7 @@ export function listReservations(
   f: {
     state: "active" | "expired" | "all";
     projectId?: string;
+    siteIds?: string[];
     now: Date;
   },
 ) {
@@ -745,6 +823,9 @@ export function listReservations(
     where: {
       companyId,
       status: TransferStatus.RESERVED,
+      ...(f.siteIds !== undefined
+        ? { fromSiteId: { in: f.siteIds } }
+        : {}),
       ...(f.projectId ? { projectId: f.projectId } : {}),
       ...(f.state === "active"
         ? { reservationExpiresAt: { gt: f.now } }
