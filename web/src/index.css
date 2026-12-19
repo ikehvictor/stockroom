@@ -2174,3 +2174,80 @@ input:disabled {
     flex-wrap: wrap;
   }
 }
+/* Transfers page */
+
+.transfer-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 20px;
+}
+
+.transfer-stats .panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.transfer-stats span,
+.transfer-detail-grid span {
+  color: var(--muted, #687386);
+  font-size: 13px;
+}
+
+.transfer-stats strong {
+  font-size: 25px;
+}
+
+.transfer-detail {
+  margin-top: 20px;
+}
+
+.transfer-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  margin: 18px 0 24px;
+}
+
+.transfer-detail-grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.transfer-status {
+  display: inline-block;
+  padding: 4px 9px;
+  border-radius: 20px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.status-in_transit {
+  background: #e7f0ff;
+  color: #2456a6;
+}
+
+.status-short_open {
+  background: #fff1db;
+  color: #945b00;
+}
+
+.status-closed {
+  background: #e7f6ec;
+  color: #18733b;
+}
+
+@media (max-width: 640px) {
+  .transfer-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .transfer-detail-grid {
+    grid-template-columns: 1fr;
+  }
+}

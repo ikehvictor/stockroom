@@ -22,6 +22,7 @@ const NAV: Array<{ heading: string; entries: NavEntry[] }> = [
       { to: "/", label: "Overview", icon: <OverviewIcon />, end: true },
       { to: "/items", label: "Items", icon: <ItemsIcon /> },
       { to: "/reservations", label: "Reservations", icon: <LayersIcon /> },
+      { to: "/transfers", label: "Transfers", icon: <LayersIcon /> }
     ],
   },
   {

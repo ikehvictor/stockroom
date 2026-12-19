@@ -354,3 +354,184 @@ export async function releaseReservation(
 
   return (await res.json()) as Reservation;
 }
+
+export type TransferStatus = "IN_TRANSIT" | "SHORT_OPEN" | "CLOSED";
+
+export type StockGrade = "GOOD" | "SECONDS" | "SCRAP";
+
+export interface TransferLine {
+  id: number;
+  itemId: string;
+  fromLocationId: string | null;
+  grade: StockGrade;
+  lengthMm: number | null;
+  qty: string | number;
+  pieces: number | null;
+  receivedQty: string | number | null;
+  receivedPieces: number | null;
+  shortfallQty: string | number | null;
+  shortReason: string | null;
+  reservedQty: string | number | null;
+  reservationLineId: number | null;
+  inTransitQty: string | number;
+  inTransitPieces: number | null;
+}
+
+export interface Transfer {
+  id: number;
+  number: string;
+  fromSiteId: string;
+  toSiteId: string | null;
+  transitLocationId: string | null;
+  truckNo: string | null;
+  driver: string | null;
+  loadedBy: string | null;
+  slipNo: string | null;
+  status: TransferStatus;
+  weightOutKg: string | number | null;
+  weightInKg: string | number | null;
+  supervisorNote: string | null;
+  dispatchedAt: string;
+  projectId: string | null;
+  reservationExpiresAt: string | null;
+  lines: TransferLine[];
+}
+
+export interface DispatchTransferInput {
+  fromSiteId: string;
+  toSiteId: string;
+  truckNo: string;
+  driver: string;
+  slipNo?: string;
+  weightOutKg?: number;
+  lines: Array<{
+    itemId: string;
+    unit: string;
+    qty: number;
+    pieces?: number;
+    grade?: StockGrade;
+    lengthMm?: number;
+    locationId?: string;
+  }>;
+}
+
+export interface ReceiveTransferInput {
+  weightInKg?: number;
+  lines: Array<{
+    lineId: number;
+    receivedQty: number;
+    receivedPieces?: number;
+    locationId?: string;
+    reasonCode?: string;
+    note?: string;
+  }>;
+}
+
+export interface CloseTransferInput {
+  reasonCode?: string;
+  note?: string;
+}
+
+export interface TransferQuery {
+  status?: TransferStatus;
+  siteId?: string;
+  limit?: number;
+}
+
+export async function fetchTransfers(
+  token: string,
+  query: TransferQuery = {},
+  signal?: AbortSignal,
+): Promise<Transfer[]> {
+  const params = new URLSearchParams();
+
+  if (query.status) params.set("status", query.status);
+  if (query.siteId) params.set("siteId", query.siteId);
+  if (query.limit !== undefined) params.set("limit", String(query.limit));
+
+  const qs = params.toString();
+
+  return getJson<Transfer[]>(
+    `/api/v1/transfers${qs ? `?${qs}` : ""}`,
+    token,
+    signal,
+  );
+}
+
+export async function fetchTransfer(
+  token: string,
+  id: number,
+  signal?: AbortSignal,
+): Promise<Transfer> {
+  return getJson<Transfer>(
+    `/api/v1/transfers/${id}`,
+    token,
+    signal,
+  );
+}
+
+export async function fetchInTransitTransfers(
+  token: string,
+  signal?: AbortSignal,
+): Promise<Transfer[]> {
+  return getJson<Transfer[]>(
+    "/api/v1/transfers/in-transit",
+    token,
+    signal,
+  );
+}
+
+export async function fetchOpenShortfalls(
+  token: string,
+  signal?: AbortSignal,
+): Promise<Transfer[]> {
+  return getJson<Transfer[]>(
+    "/api/v1/transfers/shortfalls",
+    token,
+    signal,
+  );
+}
+
+export async function dispatchTransfer(
+  token: string,
+  input: DispatchTransferInput,
+): Promise<Transfer> {
+  const res = await send("/api/v1/transfers", {
+    method: "POST",
+    token,
+    contentType: "application/json",
+    body: JSON.stringify(input),
+  });
+
+  return (await res.json()) as Transfer;
+}
+
+export async function receiveTransfer(
+  token: string,
+  id: number,
+  input: ReceiveTransferInput,
+): Promise<Transfer> {
+  const res = await send(`/api/v1/transfers/${id}/receive`, {
+    method: "POST",
+    token,
+    contentType: "application/json",
+    body: JSON.stringify(input),
+  });
+
+  return (await res.json()) as Transfer;
+}
+
+export async function closeTransfer(
+  token: string,
+  id: number,
+  input: CloseTransferInput,
+): Promise<Transfer> {
+  const res = await send(`/api/v1/transfers/${id}/close`, {
+    method: "POST",
+    token,
+    contentType: "application/json",
+    body: JSON.stringify(input),
+  });
+
+  return (await res.json()) as Transfer;
+}
