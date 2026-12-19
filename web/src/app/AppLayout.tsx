@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { NavLink, useLocation } from "react-router-dom";
-import { CloseIcon, ItemsIcon, MenuIcon, OverviewIcon, SignOutIcon, UploadIcon } from "../components/icons";
+import { CloseIcon, ItemsIcon, MenuIcon, OverviewIcon, SignOutIcon, UploadIcon, LayersIcon } from "../components/icons";
 import { Wordmark } from "../components/Logo";
 import { ROLE_LABELS } from "../lib/roles";
 import { ErrorBoundary } from "./ErrorBoundary";
@@ -21,6 +21,7 @@ const NAV: Array<{ heading: string; entries: NavEntry[] }> = [
     entries: [
       { to: "/", label: "Overview", icon: <OverviewIcon />, end: true },
       { to: "/items", label: "Items", icon: <ItemsIcon /> },
+      { to: "/reservations", label: "Reservations", icon: <LayersIcon /> },
     ],
   },
   {

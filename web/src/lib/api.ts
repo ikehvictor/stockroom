@@ -26,22 +26,40 @@ export class ApiError extends Error {
   }
 }
 
+
+
 async function readError(res: Response): Promise<ApiError> {
   let code = "http_error";
   let message = `Request failed with HTTP ${res.status}`;
   let requestId = res.headers.get("X-Request-Id") ?? undefined;
   let details: unknown;
+
   try {
-    const body = (await res.json()) as { error?: string; message?: string; requestId?: string; details?: unknown };
-    if (body.error) code = body.error;
+    const body = (await res.json()) as {
+      error?: string | { code?: string; message?: string };
+      message?: string;
+      requestId?: string;
+      details?: unknown;
+    };
+
+    if (typeof body.error === "string") {
+      code = body.error;
+    } else if (body.error && typeof body.error === "object") {
+      code = body.error.code ?? code;
+      message = body.error.message ?? message;
+    }
+
     if (body.message) message = body.message;
     if (body.requestId) requestId = body.requestId;
     details = body.details;
   } catch {
-    // Not JSON (for example a proxy error page); keep the generic message.
+    // Keep the generic message for non-JSON responses.
   }
+
   return new ApiError(res.status, code, message, requestId, details);
 }
+
+
 
 interface RequestOptions {
   method?: string;
@@ -245,4 +263,94 @@ export async function fetchReport(token: string, reportPath: string, signal?: Ab
   if (!/^\/api\/v1\/imports\/item-file\/[a-f0-9]{64}\/report$/.test(reportPath)) throw new Error("Not a report address");
   const res = await send(reportPath, { token, signal, timeoutMs: 60_000 });
   return res.blob();
+}
+
+
+export interface ReservationLine {
+  id: number;
+  itemId: string;
+  fromLocationId: string;
+  lengthMm: number;
+  qty: string | number;
+  reservedQty: string | number;
+  pieces: number | null;
+}
+
+export interface Reservation {
+  id: number;
+  projectId: string;
+  fromSiteId: string;
+  status: string;
+  reservationExpiresAt: string | null;
+  active: boolean;
+  createdAt: string;
+  lines: ReservationLine[];
+}
+
+export interface CreateReservationInput {
+  projectId: string;
+  fromSiteId: string;
+  lines: Array<{
+    itemId: string;
+    fromLocationId: string;
+    lengthMm?: number | null;
+    qty: number;
+    pieces?: number | null;
+  }>;
+}
+
+export type ReservationState = "active" | "expired" | "all";
+
+export async function fetchReservations(
+  token: string,
+  state: ReservationState = "active",
+  signal?: AbortSignal,
+): Promise<Reservation[]> {
+  const params = new URLSearchParams({ state });
+
+  return getJson<Reservation[]>(
+    `/api/v1/reservations?${params.toString()}`,
+    token,
+    signal,
+  );
+}
+
+export async function fetchReservation(
+  token: string,
+  id: number,
+  signal?: AbortSignal,
+): Promise<Reservation> {
+  return getJson<Reservation>(
+    `/api/v1/reservations/${id}`,
+    token,
+    signal,
+  );
+}
+
+export async function createReservation(
+  token: string,
+  input: CreateReservationInput,
+): Promise<Reservation> {
+  const res = await send("/api/v1/reservations", {
+    method: "POST",
+    token,
+    contentType: "application/json",
+    body: JSON.stringify(input),
+  });
+
+  return (await res.json()) as Reservation;
+}
+
+export async function releaseReservation(
+  token: string,
+  id: number,
+): Promise<Reservation> {
+  const res = await send(`/api/v1/reservations/${id}/release`, {
+    method: "POST",
+    token,
+    contentType: "application/json",
+    body: JSON.stringify({}),
+  });
+
+  return (await res.json()) as Reservation;
 }
