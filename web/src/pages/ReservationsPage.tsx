@@ -65,12 +65,10 @@ export function ReservationsPage() {
   const [actionLoading, setActionLoading] = useState(false);
 
   const loadReservations = useCallback(async () => {
-    setLoading(true);
-    setError("");
-
     try {
       const result = await fetchReservations(session.token, filter);
       setReservations(result);
+      setError("");
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -79,8 +77,13 @@ export function ReservationsPage() {
   }, [session.token, filter]);
 
   useEffect(() => {
-    void loadReservations();
-  }, [loadReservations]);
+  void Promise.resolve().then(loadReservations);
+}, [loadReservations]);
+
+  function changeFilter(value: ReservationState) {
+    setLoading(true);
+    setFilter(value);
+  }
 
   function updateLine(
     index: number,
@@ -167,8 +170,12 @@ export function ReservationsPage() {
       await createReservation(session.token, input);
       setShowCreate(false);
       resetCreateForm();
-      setFilter("active");
-      await loadReservations();
+      if (filter === "active") {
+        setLoading(true);
+        await loadReservations();
+      } else {
+        changeFilter("active");
+      }
     } catch (err) {
       setFormError(errorMessage(err));
     } finally {
@@ -258,7 +265,10 @@ export function ReservationsPage() {
 
           <button
             className="button-secondary"
-            onClick={() => void loadReservations()}
+            onClick={() => {
+              setLoading(true);
+              void loadReservations();
+            }}
             disabled={loading}
           >
             Refresh
@@ -271,7 +281,7 @@ export function ReservationsPage() {
             <select
               value={filter}
               onChange={(event) =>
-                setFilter(event.target.value as ReservationState)
+                changeFilter(event.target.value as ReservationState)
               }
             >
               <option value="active">Active</option>

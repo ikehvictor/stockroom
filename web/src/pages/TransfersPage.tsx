@@ -102,9 +102,6 @@ export function TransfersPage() {
   const [detailLoading, setDetailLoading] = useState(false);
 
   const loadTransfers = useCallback(async () => {
-    setLoading(true);
-    setError("");
-
     try {
       const result = await fetchTransfers(
         session.token,
@@ -112,6 +109,7 @@ export function TransfersPage() {
       );
 
       setTransfers(result);
+      setError("");
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -120,8 +118,13 @@ export function TransfersPage() {
   }, [session.token, filter]);
 
   useEffect(() => {
-    void loadTransfers();
-  }, [loadTransfers]);
+  void Promise.resolve().then(loadTransfers);
+}, [loadTransfers]);
+
+  function changeFilter(value: TransferStatus | "ALL") {
+    setLoading(true);
+    setFilter(value);
+  }
 
   // Load active items for the dispatch dropdown
   useEffect(() => {
@@ -680,7 +683,7 @@ export function TransfersPage() {
           <select
             value={filter}
             onChange={(event) =>
-              setFilter(event.target.value as TransferStatus | "ALL")
+              changeFilter(event.target.value as TransferStatus | "ALL")
             }
           >
             <option value="ALL">All transfers</option>
