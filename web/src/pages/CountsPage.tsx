@@ -99,6 +99,7 @@ export function CountsPage() {
   const [rejectReason, setRejectReason] = useState("");
   const [showRejectForm, setShowRejectForm] = useState(false);
 
+    // Reload counts after create, submit, approve, reject or post actions.
   const loadCounts = useCallback(async () => {
     try {
       const result = await fetchCounts(session.token);
@@ -111,9 +112,35 @@ export function CountsPage() {
     }
   }, [session.token]);
 
+  // Initial count loading.
   useEffect(() => {
-    void loadCounts();
-  }, [loadCounts]);
+    let active = true;
+
+    async function loadInitialCounts() {
+      try {
+        const result = await fetchCounts(session.token);
+
+        if (active) {
+          setCounts(result);
+          setError("");
+        }
+      } catch (err) {
+        if (active) {
+          setError(errorMessage(err));
+        }
+      } finally {
+        if (active) {
+          setLoading(false);
+        }
+      }
+    }
+
+    void loadInitialCounts();
+
+    return () => {
+      active = false;
+    };
+  }, [session.token]);
 
   // Load catalogue data used by the count creation and entry forms.
   useEffect(() => {
@@ -121,6 +148,7 @@ export function CountsPage() {
 
     async function loadCatalog() {
       setCatalogLoading(true);
+
       try {
         const [itemResult, facetResult] = await Promise.all([
           fetchItems(session.token, { limit: 200 }),
@@ -132,13 +160,18 @@ export function CountsPage() {
         setItems(itemResult.items.filter((item) => item.active));
         setCategories(facetResult.categories);
       } catch (err) {
-        if (active) setError(errorMessage(err));
+        if (active) {
+          setError(errorMessage(err));
+        }
       } finally {
-        if (active) setCatalogLoading(false);
+        if (active) {
+          setCatalogLoading(false);
+        }
       }
     }
 
     void loadCatalog();
+
     return () => {
       active = false;
     };
