@@ -141,11 +141,19 @@ export interface SessionUser {
   login: string;
   role: UserRole;
   siteIds: string[];
+  sites: SessionSite[];
 }
 
 export interface Session {
   token: string;
   user: SessionUser;
+}
+export interface SessionSite {
+  id: string;
+  code: string;
+  name: string;
+  kind: "YARD" | "SHOWROOM" | "TRANSIT";
+  hasWeighbridge: boolean;
 }
 
 export async function login(loginName: string, password: string, signal?: AbortSignal): Promise<Session> {
@@ -167,6 +175,8 @@ export interface ItemSummary {
   brand: string;
   sizeGrade: string | null;
   baseUnit: string;
+  lengthMm: number | null;
+  tracksPieces: boolean;
   active: boolean;
 }
 
@@ -195,7 +205,27 @@ export async function fetchItems(token: string, query: ItemQuery = {}, signal?: 
   const qs = params.toString();
   return getJson<ItemPage>(`/api/v1/items${qs ? `?${qs}` : ""}`, token, signal);
 }
+export interface StockLocation {
+  id: string;
+  code: string;
+  siteId: string;
+}
 
+export async function fetchLocations(
+  token: string,
+  siteId: string,
+  signal?: AbortSignal,
+): Promise<StockLocation[]> {
+  const params = new URLSearchParams({ siteId });
+
+  const result = await getJson<{ locations: StockLocation[] }>(
+    `/api/v1/locations?${params.toString()}`,
+    token,
+    signal,
+  );
+
+  return result.locations;
+}
 export interface NamedCount {
   id: string;
   name: string;
@@ -534,4 +564,209 @@ export async function closeTransfer(
   });
 
   return (await res.json()) as Transfer;
+}
+export type CountScope = "LOCATION" | "CATEGORY";
+
+export type CountStatus =
+  | "OPEN"
+  | "SUBMITTED"
+  | "APPROVED"
+  | "REJECTED"
+  | "POSTED";
+
+export interface CountSummary {
+  id: string;
+  siteId: string;
+  scope: CountScope;
+  locationId: string | null;
+  categoryId: string | null;
+  status: CountStatus;
+  countedBy: string;
+  approvedBy: string | null;
+  rejectedBy: string | null;
+  rejectionReason: string | null;
+  createdAt: string;
+  submittedAt: string | null;
+  approvedAt: string | null;
+  rejectedAt: string | null;
+  postedAt: string | null;
+}
+
+export interface CountLine {
+  id: string;
+  countId: string;
+  itemId: string;
+  locationId: string;
+  grade: StockGrade;
+  lengthMm: number | null;
+  countedQty: string | number;
+  countedPieces: number | null;
+  countedAt: string;
+}
+
+export interface CountLineInput {
+  itemId: string;
+  locationId: string;
+  grade?: StockGrade;
+  lengthMm?: number;
+  countedQty: number;
+  countedPieces?: number;
+}
+
+export interface CreateCountInput {
+  siteId: string;
+  scope: CountScope;
+  locationId?: string;
+  categoryId?: string;
+}
+
+export interface CounterCountDetail {
+  view: "counter";
+  count: CountSummary;
+  lines: CountLine[];
+}
+
+export interface CountReviewLine extends CountLine {
+  expectedQty: string | number;
+  expectedPieces: number | null;
+  varianceQty: string | number;
+  variancePieces: number | null;
+}
+
+export interface ReviewCountDetail {
+  view: "review";
+  count: CountSummary;
+  lines: CountReviewLine[];
+  totals: {
+    expectedQty: string | number;
+    countedQty: string | number;
+    varianceQty: string | number;
+  };
+}
+
+export type CountDetail = CounterCountDetail | ReviewCountDetail;
+export async function fetchCounts(
+  token: string,
+  signal?: AbortSignal,
+): Promise<CountSummary[]> {
+  const result = await getJson<{ counts: CountSummary[] }>(
+    "/api/v1/counts",
+    token,
+    signal,
+  );
+
+  return result.counts;
+}
+
+export async function fetchCount(
+  token: string,
+  countId: string,
+  signal?: AbortSignal,
+): Promise<CountDetail> {
+  return getJson<CountDetail>(
+    `/api/v1/counts/${encodeURIComponent(countId)}`,
+    token,
+    signal,
+  );
+}
+
+export async function createCount(
+  token: string,
+  input: CreateCountInput,
+): Promise<CountSummary> {
+  const res = await send("/api/v1/counts", {
+    method: "POST",
+    token,
+    contentType: "application/json",
+    body: JSON.stringify(input),
+  });
+
+  return (await res.json()) as CountSummary;
+}
+
+export async function addCountLines(
+  token: string,
+  countId: string,
+  lines: CountLineInput[],
+): Promise<{ lines: CountLine[] }> {
+  const res = await send(
+    `/api/v1/counts/${encodeURIComponent(countId)}/lines`,
+    {
+      method: "POST",
+      token,
+      contentType: "application/json",
+      body: JSON.stringify({ lines }),
+    },
+  );
+
+  return (await res.json()) as { lines: CountLine[] };
+}
+
+export async function submitCount(
+  token: string,
+  countId: string,
+): Promise<CountSummary> {
+  const res = await send(
+    `/api/v1/counts/${encodeURIComponent(countId)}/submit`,
+    {
+      method: "POST",
+      token,
+      contentType: "application/json",
+      body: JSON.stringify({}),
+    },
+  );
+
+  return (await res.json()) as CountSummary;
+}
+
+export async function approveCount(
+  token: string,
+  countId: string,
+): Promise<CountSummary> {
+  const res = await send(
+    `/api/v1/counts/${encodeURIComponent(countId)}/approve`,
+    {
+      method: "POST",
+      token,
+      contentType: "application/json",
+      body: JSON.stringify({}),
+    },
+  );
+
+  return (await res.json()) as CountSummary;
+}
+
+export async function rejectCount(
+  token: string,
+  countId: string,
+  reason: string,
+): Promise<CountSummary> {
+  const res = await send(
+    `/api/v1/counts/${encodeURIComponent(countId)}/reject`,
+    {
+      method: "POST",
+      token,
+      contentType: "application/json",
+      body: JSON.stringify({ reason }),
+    },
+  );
+
+  return (await res.json()) as CountSummary;
+}
+
+export async function postCount(
+  token: string,
+  countId: string,
+): Promise<CountSummary> {
+  const res = await send(
+    `/api/v1/counts/${encodeURIComponent(countId)}/post`,
+    {
+      method: "POST",
+      token,
+      contentType: "application/json",
+      body: JSON.stringify({}),
+    },
+  );
+
+  return (await res.json()) as CountSummary;
 }

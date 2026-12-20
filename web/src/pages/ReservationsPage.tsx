@@ -154,9 +154,9 @@ export function ReservationsPage() {
     if (
       input.lines.some(
         (line) =>
-          (line.lengthMm !== undefined &&
+          (line.lengthMm != null &&
             (!Number.isInteger(line.lengthMm) || line.lengthMm <= 0)) ||
-          (line.pieces !== undefined &&
+          (line.pieces != null &&
             (!Number.isInteger(line.pieces) || line.pieces < 0)),
       )
     ) {

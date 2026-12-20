@@ -20,6 +20,8 @@ export interface ItemSummary {
   sizeGrade: string | null;
   baseUnit: string;
   active: boolean;
+  lengthMm: number | null;
+  tracksPieces: boolean;
 }
 
 export interface NamedCount {
@@ -157,6 +159,8 @@ export function createItemsRouter(deps: ItemsRouterDeps): Router {
           active: true,
           category: { select: { name: true } },
           brand: { select: { name: true } },
+          lengthMm: true,
+          tracksPieces: true,
         },
       });
       const total = await tx.item.count({ where });
@@ -172,6 +176,8 @@ export function createItemsRouter(deps: ItemsRouterDeps): Router {
       sizeGrade: r.sizeGrade,
       baseUnit: r.baseUnit,
       active: r.active,
+      lengthMm: r.lengthMm,
+      tracksPieces: r.tracksPieces,
     }));
     res.json({ items, total, limit, offset });
   };
