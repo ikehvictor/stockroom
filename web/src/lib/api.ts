@@ -191,6 +191,8 @@ export interface ItemQuery {
   search?: string;
   categoryId?: string;
   brandId?: string;
+  /** Only these items (at most 100). */
+  ids?: string[];
   limit?: number;
   offset?: number;
 }
@@ -200,11 +202,18 @@ export async function fetchItems(token: string, query: ItemQuery = {}, signal?: 
   if (query.search) params.set("search", query.search);
   if (query.categoryId) params.set("categoryId", query.categoryId);
   if (query.brandId) params.set("brandId", query.brandId);
+  if (query.ids?.length) params.set("ids", query.ids.join(","));
   if (query.limit !== undefined) params.set("limit", String(query.limit));
   if (query.offset !== undefined) params.set("offset", String(query.offset));
   const qs = params.toString();
   return getJson<ItemPage>(`/api/v1/items${qs ? `?${qs}` : ""}`, token, signal);
 }
+/** Every active site of the signed-in user's company. */
+export async function fetchSites(token: string, signal?: AbortSignal): Promise<SessionSite[]> {
+  const result = await getJson<{ sites: SessionSite[] }>("/api/v1/sites", token, signal);
+  return result.sites;
+}
+
 export interface StockLocation {
   id: string;
   code: string;
@@ -313,7 +322,11 @@ export interface Reservation {
   status: string;
   reservationExpiresAt: string | null;
   active: boolean;
-  createdAt: string;
+  /** When the reservation was made (reservations are stored with the transfers). */
+  dispatchedAt: string;
+  reservedBy: string | null;
+  releasedBy: string | null;
+  releasedAt: string | null;
   lines: ReservationLine[];
 }
 
@@ -434,6 +447,8 @@ export interface DispatchTransferInput {
   driver: string;
   slipNo?: string;
   weightOutKg?: number;
+  /** Set when the load is taken from a reservation; every line then names its reservation line. */
+  reservationId?: number;
   lines: Array<{
     itemId: string;
     unit: string;
@@ -442,6 +457,7 @@ export interface DispatchTransferInput {
     grade?: StockGrade;
     lengthMm?: number;
     locationId?: string;
+    reservationLineId?: number;
   }>;
 }
 
@@ -638,9 +654,8 @@ export interface ReviewCountDetail {
   count: CountSummary;
   lines: CountReviewLine[];
   totals: {
-    expectedQty: string | number;
-    countedQty: string | number;
-    varianceQty: string | number;
+    lines: number;
+    linesWithVariance: number;
   };
 }
 

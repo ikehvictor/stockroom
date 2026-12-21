@@ -107,6 +107,7 @@ describe("transfers and counts on a real database", () => {
       ledger: deps,
       transfers: deps,
       counts: deps,
+      items: deps,
     });
   });
 
@@ -461,6 +462,17 @@ describe("transfers and counts on a real database", () => {
         expect(res.status).toBe(403);
       }
     });
+  });
+
+  it("lists the company's own sites and looks items up by id, for the screens' pickers", async () => {
+    const { yard, showroom, transit } = fixture.companyA.sites;
+    const sites = (await api(tokens.staff).get("/sites")).body.sites.map((s: { id: string }) => s.id);
+    expect(sites.sort()).toEqual([yard.id, showroom.id, transit.id].sort());
+    expect((await api(tokens.otherAdmin).get("/sites")).body.sites.map((s: { id: string }) => s.id)).not.toContain(yard.id);
+    const { primaryItemId, secondaryItemId } = fixture.companyA.items;
+    const found = await api(tokens.staff).get(`/items?ids=${primaryItemId},${secondaryItemId}`);
+    expect(found.body.items.map((i: { id: string }) => i.id).sort()).toEqual([primaryItemId, secondaryItemId].sort());
+    expect((await api(tokens.otherAdmin).get(`/items?ids=${primaryItemId}`)).body.items).toEqual([]);
   });
 
   it("answers another company with not found (acceptance 1)", async () => {

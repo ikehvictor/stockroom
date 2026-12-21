@@ -1,14 +1,17 @@
 
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { useSession } from "../app/session";
+import { ItemSearchSelect, LocationSelect, SiteSelect } from "../components/pickers";
+import { useItemLookup, useLocations, useSites } from "../lib/lookups";
 import {
   ApiError,
   fetchTransfers,
   fetchTransfer,
-  fetchItems,
   dispatchTransfer,
   receiveTransfer,
   closeTransfer,
+  type Reservation,
   type Transfer,
   type StockGrade,
   type ItemSummary,
@@ -30,8 +33,19 @@ function formatDate(value: string | null | undefined): string {
   return date.toLocaleString();
 }
 
+/** Reasons a quantity can be short (BRD rule 9). */
+const SHORT_REASONS: Array<[string, string]> = [
+  ["BREAKAGE", "Breakage"],
+  ["WASTAGE_IN_CUTTING", "Wastage in cutting"],
+  ["MISCOUNT", "Miscount"],
+  ["THEFT_SUSPECTED", "Theft suspected"],
+  ["OTHER", "Other (add a note)"],
+];
+
 type DispatchLineDraft = {
+  item: ItemSummary | null;
   itemId: string;
+  reservationLineId?: number;
   unit: string;
   qty: string;
   pieces: string;
@@ -41,6 +55,7 @@ type DispatchLineDraft = {
 };
 
 const emptyDispatchLine = (): DispatchLineDraft => ({
+  item: null,
   itemId: "",
   unit: "",
   qty: "",
@@ -54,17 +69,37 @@ type ReceiveLineDraft = {
   lineId: number;
   receivedQty: string;
   receivedPieces: string;
+  reasonCode: string;
+  note: string;
 };
+
+/** Turns a reservation into dispatch lines: what is still reserved, from where it is held. */
+function linesFromReservation(r: Reservation): DispatchLineDraft[] {
+  return r.lines
+    .filter((l) => Number(l.reservedQty) > 0)
+    .map((l) => ({
+      ...emptyDispatchLine(),
+      itemId: l.itemId,
+      reservationLineId: l.id,
+      qty: String(l.reservedQty),
+      lengthMm: l.lengthMm ? String(l.lengthMm) : "",
+      locationId: l.fromLocationId,
+    }));
+}
 
 export function TransfersPage() {
   const { session } = useSession();
+  const navigate = useNavigate();
+  const routeState = useLocation().state as { reservation?: Reservation } | null;
+  const fromReservation = routeState?.reservation ?? null;
+  const { sites, siteName } = useSites(session.token);
 
   // Dispatch form
-  const [showDispatchForm, setShowDispatchForm] = useState(false);
+  const [showDispatchForm, setShowDispatchForm] = useState(fromReservation !== null);
   const [dispatching, setDispatching] = useState(false);
 
   const [dispatchForm, setDispatchForm] = useState({
-    fromSiteId: "",
+    fromSiteId: fromReservation?.fromSiteId ?? "",
     toSiteId: "",
     truckNo: "",
     driver: "",
@@ -72,13 +107,11 @@ export function TransfersPage() {
     weightOutKg: "",
   });
 
-  const [dispatchLines, setDispatchLines] = useState<DispatchLineDraft[]>([
-    emptyDispatchLine(),
-  ]);
-
-  // Item catalogue
-  const [items, setItems] = useState<ItemSummary[]>([]);
-  const [itemsLoading, setItemsLoading] = useState(false);
+  const [dispatchLines, setDispatchLines] = useState<DispatchLineDraft[]>(
+    fromReservation ? linesFromReservation(fromReservation) : [emptyDispatchLine()],
+  );
+  const [reservationId, setReservationId] = useState<number | null>(fromReservation?.id ?? null);
+  const sourceLocations = useLocations(session.token, dispatchForm.fromSiteId);
 
   // Receive form
   const [showReceiveForm, setShowReceiveForm] = useState(false);
@@ -99,6 +132,21 @@ export function TransfersPage() {
   const [error, setError] = useState("");
 
   const [selected, setSelected] = useState<Transfer | null>(null);
+  // The detail opens below the register, so bring it into view when a transfer is opened.
+  const detailRef = useRef<HTMLElement>(null);
+  const selectedId = selected?.id;
+  useEffect(() => {
+    if (selectedId !== undefined) detailRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, [selectedId]);
+  const itemLookup = useItemLookup(session.token, [
+    ...dispatchLines.map((l) => l.itemId).filter(Boolean),
+    ...(selected?.lines.map((l) => l.itemId) ?? []),
+  ]);
+  const itemName = (id: string) => {
+    const item = itemLookup.get(id);
+    return item ? `${item.code} · ${item.name}` : "Loading…";
+  };
+  const unitOf = (line: DispatchLineDraft) => line.unit || line.item?.baseUnit || itemLookup.get(line.itemId)?.baseUnit || "";
   const [detailLoading, setDetailLoading] = useState(false);
 
   const loadTransfers = useCallback(async () => {
@@ -126,24 +174,6 @@ export function TransfersPage() {
     setFilter(value);
   }
 
-  // Load active items for the dispatch dropdown
-  useEffect(() => {
-    async function loadItems() {
-      setItemsLoading(true);
-
-      try {
-        const result = await fetchItems(session.token);
-        setItems(result.items.filter((item) => item.active));
-      } catch (err) {
-        setError(errorMessage(err));
-      } finally {
-        setItemsLoading(false);
-      }
-    }
-
-    void loadItems();
-  }, [session.token]);
-
   // Open transfer details
   async function openDetails(id: number) {
     setDetailLoading(true);
@@ -155,10 +185,13 @@ export function TransfersPage() {
       setSelected(result);
 
       setReceiveLines(
+        // Start from what was sent, so the receiver only changes what is short.
         result.lines.map((line) => ({
           lineId: line.id,
-          receivedQty: String(line.receivedQty ?? ""),
-          receivedPieces: String(line.receivedPieces ?? ""),
+          receivedQty: String(line.receivedQty ?? line.qty),
+          receivedPieces: line.pieces === null ? "" : String(line.receivedPieces ?? line.pieces),
+          reasonCode: "",
+          note: "",
         })),
       );
 
@@ -213,9 +246,12 @@ export function TransfersPage() {
           ? { weightOutKg: Number(dispatchForm.weightOutKg) }
           : {}),
 
+        ...(reservationId !== null ? { reservationId } : {}),
+
         lines: dispatchLines.map((line) => ({
+          ...(line.reservationLineId !== undefined ? { reservationLineId: line.reservationLineId } : {}),
           itemId: line.itemId,
-          unit: line.unit.trim(),
+          unit: unitOf(line).trim(),
           qty: Number(line.qty),
 
           ...(line.pieces
@@ -246,6 +282,10 @@ export function TransfersPage() {
       });
 
       setDispatchLines([emptyDispatchLine()]);
+      if (reservationId !== null) {
+        setReservationId(null);
+        navigate("/transfers", { replace: true, state: null });
+      }
 
       await loadTransfers();
     } catch (err) {
@@ -274,9 +314,11 @@ export function TransfersPage() {
           lineId: line.lineId,
           receivedQty: Number(line.receivedQty),
 
-          ...(line.receivedPieces
+          ...(line.receivedPieces !== ""
             ? { receivedPieces: Number(line.receivedPieces) }
             : {}),
+          ...(line.reasonCode ? { reasonCode: line.reasonCode } : {}),
+          ...(line.note.trim() ? { note: line.note.trim() } : {}),
         })),
       });
 
@@ -346,42 +388,37 @@ export function TransfersPage() {
         <section className="panel" style={{ marginBottom: 20 }}>
           <div className="panel-header">
             <div>
-              <h2>Dispatch stock</h2>
+              <h2>{reservationId !== null ? `Take a load from reservation #${reservationId}` : "Dispatch stock"}</h2>
               <p className="panel-note">
-                Create a transfer between two sites.
+                {reservationId !== null
+                  ? "Quantities start at what is still reserved. Lower them to send part; the rest stays reserved."
+                  : "The stock leaves this site now and shows as in transit until it is received."}
               </p>
             </div>
           </div>
 
           <form onSubmit={handleDispatch}>
             <div className="reservation-form-grid">
-              <label>
-                Source site ID
-                <input
-                  required
-                  value={dispatchForm.fromSiteId}
-                  onChange={(e) =>
-                    setDispatchForm({
-                      ...dispatchForm,
-                      fromSiteId: e.target.value,
-                    })
-                  }
-                />
-              </label>
+              <SiteSelect
+                label="From"
+                sites={sites}
+                value={dispatchForm.fromSiteId}
+                disabled={reservationId !== null}
+                onChange={(id) => {
+                  setDispatchForm({ ...dispatchForm, fromSiteId: id });
+                  setDispatchLines((current) => current.map((l) => ({ ...l, locationId: "" })));
+                }}
+                required
+              />
 
-              <label>
-                Destination site ID
-                <input
-                  required
-                  value={dispatchForm.toSiteId}
-                  onChange={(e) =>
-                    setDispatchForm({
-                      ...dispatchForm,
-                      toSiteId: e.target.value,
-                    })
-                  }
-                />
-              </label>
+              <SiteSelect
+                label="To"
+                sites={sites}
+                exclude={dispatchForm.fromSiteId}
+                value={dispatchForm.toSiteId}
+                onChange={(id) => setDispatchForm({ ...dispatchForm, toSiteId: id })}
+                required
+              />
 
               <label>
                 Truck number
@@ -454,47 +491,34 @@ export function TransfersPage() {
                   borderRadius: 10,
                 }}
               >
-                <label>
-                  Stock item
-                  <select
-                    required
-                    value={line.itemId}
-                    disabled={itemsLoading}
-                    onChange={(e) => {
-                      const selectedItem = items.find(
-                        (item) => item.id === e.target.value,
-                      );
-
+                {line.reservationLineId !== undefined ? (
+                  <div className="field">
+                    <span>Item (reserved)</span>
+                    <strong>{itemName(line.itemId)}</strong>
+                  </div>
+                ) : (
+                  <ItemSearchSelect
+                    label="Item"
+                    token={session.token}
+                    value={line.item}
+                    onChange={(picked) =>
                       setDispatchLines((current) =>
                         current.map((item, i) =>
                           i === index
-                            ? {
-                                ...item,
-                                itemId: e.target.value,
-                                unit: selectedItem?.baseUnit ?? item.unit,
-                              }
+                            ? { ...item, item: picked, itemId: picked?.id ?? "", unit: picked?.baseUnit ?? item.unit }
                             : item,
                         ),
-                      );
-                    }}
-                  >
-                    <option value="">
-                      {itemsLoading ? "Loading items..." : "Select item"}
-                    </option>
-
-                    {items.map((item) => (
-                      <option key={item.id} value={item.id}>
-                        {item.code} - {item.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                      )
+                    }
+                    required
+                  />
+                )}
 
                 <label>
                   Unit
                   <input
                     required
-                    value={line.unit}
+                    value={unitOf(line)}
                     placeholder="e.g. KG"
                     onChange={(e) =>
                       setDispatchLines((current) =>
@@ -589,21 +613,18 @@ export function TransfersPage() {
                   />
                 </label>
 
-                <label>
-                  Source location ID
-                  <input
-                    value={line.locationId}
-                    onChange={(e) =>
-                      setDispatchLines((current) =>
-                        current.map((item, i) =>
-                          i === index
-                            ? { ...item, locationId: e.target.value }
-                            : item,
-                        ),
-                      )
-                    }
-                  />
-                </label>
+                <LocationSelect
+                  label="Taken from (location)"
+                  locations={sourceLocations}
+                  value={line.locationId}
+                  disabled={line.reservationLineId !== undefined}
+                  emptyLabel="MAIN (default)"
+                  onChange={(id) =>
+                    setDispatchLines((current) =>
+                      current.map((item, i) => (i === index ? { ...item, locationId: id } : item)),
+                    )
+                  }
+                />
 
                 {dispatchLines.length > 1 && (
                   <button
@@ -638,7 +659,7 @@ export function TransfersPage() {
               <button
                 type="submit"
                 className="button-primary"
-                disabled={dispatching || itemsLoading}
+                disabled={dispatching}
               >
                 {dispatching ? "Dispatching..." : "Dispatch transfer"}
               </button>
@@ -698,8 +719,8 @@ export function TransfersPage() {
         ) : transfers.length === 0 ? (
           <p>No transfers found for this filter.</p>
         ) : (
-          <div className="table-wrap">
-            <table>
+          <div className="table-scroll">
+            <table className="item-table">
               <thead>
                 <tr>
                   <th>Transfer no.</th>
@@ -715,19 +736,19 @@ export function TransfersPage() {
               <tbody>
                 {transfers.map((transfer) => (
                   <tr key={transfer.id}>
-                    <td>{transfer.number}</td>
-                    <td>{transfer.fromSiteId}</td>
-                    <td>{transfer.toSiteId ?? "—"}</td>
-                    <td>{transfer.truckNo ?? "—"}</td>
-                    <td>
+                    <td data-label="Transfer no.">{transfer.number}</td>
+                    <td data-label="From site">{siteName(transfer.fromSiteId)}</td>
+                    <td data-label="To site">{siteName(transfer.toSiteId)}</td>
+                    <td data-label="Truck">{transfer.truckNo ?? "—"}</td>
+                    <td data-label="Status">
                       <span
                         className={`transfer-status status-${transfer.status.toLowerCase()}`}
                       >
                         {transfer.status.replace("_", " ")}
                       </span>
                     </td>
-                    <td>{formatDate(transfer.dispatchedAt)}</td>
-                    <td>
+                    <td data-label="Dispatched">{formatDate(transfer.dispatchedAt)}</td>
+                    <td data-label="Action">
                       <button
                         className="button-secondary"
                         onClick={() => void openDetails(transfer.id)}
@@ -746,7 +767,7 @@ export function TransfersPage() {
 
       {/* Transfer details */}
       {selected && (
-        <section className="panel transfer-detail">
+        <section className="panel transfer-detail" ref={detailRef}>
           <div className="panel-header">
             <div>
               <h2>Transfer {selected.number}</h2>
@@ -766,12 +787,12 @@ export function TransfersPage() {
           <div className="transfer-detail-grid">
             <div>
               <span>From site</span>
-              <strong>{selected.fromSiteId}</strong>
+              <strong>{siteName(selected.fromSiteId)}</strong>
             </div>
 
             <div>
               <span>To site</span>
-              <strong>{selected.toSiteId ?? "—"}</strong>
+              <strong>{siteName(selected.toSiteId)}</strong>
             </div>
 
             <div>
@@ -839,7 +860,7 @@ export function TransfersPage() {
                       >
                         <div>
                           <strong>
-                            {transferLine?.itemId ?? `Line ${line.lineId}`}
+                            {transferLine ? itemName(transferLine.itemId) : `Line ${line.lineId}`}
                           </strong>
                           <p className="panel-note">
                             Dispatched: {transferLine?.qty ?? "—"}
@@ -890,6 +911,44 @@ export function TransfersPage() {
                             }
                           />
                         </label>
+
+                        {transferLine &&
+                          (Number(line.receivedQty) < Number(transferLine.qty) ||
+                            (transferLine.pieces !== null && Number(line.receivedPieces) < transferLine.pieces)) && (
+                            <>
+                              <label>
+                                Why is it short?
+                                <select
+                                  required
+                                  value={line.reasonCode}
+                                  onChange={(e) =>
+                                    setReceiveLines((current) =>
+                                      current.map((item, i) => (i === index ? { ...item, reasonCode: e.target.value } : item)),
+                                    )
+                                  }
+                                >
+                                  <option value="">Choose a reason</option>
+                                  {SHORT_REASONS.map(([code, label]) => (
+                                    <option key={code} value={code}>
+                                      {label}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                              <label>
+                                Note
+                                <input
+                                  required={line.reasonCode === "OTHER"}
+                                  value={line.note}
+                                  onChange={(e) =>
+                                    setReceiveLines((current) =>
+                                      current.map((item, i) => (i === index ? { ...item, note: e.target.value } : item)),
+                                    )
+                                  }
+                                />
+                              </label>
+                            </>
+                          )}
                       </div>
                     );
                   })}
@@ -959,11 +1018,11 @@ export function TransfersPage() {
 
           <h3>Transfer lines</h3>
 
-          <div className="table-wrap">
-            <table>
+          <div className="table-scroll">
+            <table className="item-table">
               <thead>
                 <tr>
-                  <th>Item ID</th>
+                  <th>Item</th>
                   <th>Grade</th>
                   <th>Quantity</th>
                   <th>Pieces</th>
@@ -975,12 +1034,12 @@ export function TransfersPage() {
               <tbody>
                 {selected.lines.map((line) => (
                   <tr key={line.id}>
-                    <td>{line.itemId}</td>
-                    <td>{line.grade}</td>
-                    <td>{line.qty}</td>
-                    <td>{line.pieces ?? "—"}</td>
-                    <td>{line.receivedQty ?? "—"}</td>
-                    <td>{line.shortfallQty ?? "—"}</td>
+                    <td data-label="Item">{itemName(line.itemId)}</td>
+                    <td data-label="Grade">{line.grade}</td>
+                    <td data-label="Quantity">{line.qty}</td>
+                    <td data-label="Pieces">{line.pieces ?? "—"}</td>
+                    <td data-label="Received qty">{line.receivedQty ?? "—"}</td>
+                    <td data-label="Shortfall">{line.shortfallQty ?? "—"}</td>
                   </tr>
                 ))}
               </tbody>

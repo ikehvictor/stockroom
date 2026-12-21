@@ -1,12 +1,16 @@
 
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useNavigate } from "react-router-dom";
 import { useSession } from "../app/session";
+import { ItemSearchSelect, LocationSelect, SiteSelect } from "../components/pickers";
+import { useItemNames, useLocations, useSites } from "../lib/lookups";
 import {
   ApiError,
   createReservation,
   fetchReservation,
   fetchReservations,
   releaseReservation,
+  type ItemSummary,
   type Reservation,
   type CreateReservationInput,
   type ReservationState,
@@ -15,6 +19,7 @@ import {
 
 
 interface DraftLine {
+  item: ItemSummary | null;
   itemId: string;
   fromLocationId: string;
   lengthMm: string;
@@ -23,6 +28,7 @@ interface DraftLine {
 }
 
 const emptyLine = (): DraftLine => ({
+  item: null,
   itemId: "",
   fromLocationId: "",
   lengthMm: "",
@@ -45,8 +51,14 @@ function errorMessage(error: unknown): string {
   return "Something went wrong. Please try again.";
 }
 
+/** Who may reserve or release (the API checks this too). */
+const RESERVE_ROLES = ["ADMINISTRATOR", "YARD_SUPERVISOR"];
+
 export function ReservationsPage() {
   const { session } = useSession();
+  const navigate = useNavigate();
+  const { sites, siteName } = useSites(session.token);
+  const canReserve = RESERVE_ROLES.includes(session.user.role);
 
   const [filter, setFilter] = useState<ReservationState>("active");
   const [reservations, setReservations] = useState<Reservation[]>([]);
@@ -61,6 +73,20 @@ export function ReservationsPage() {
   const [formError, setFormError] = useState("");
 
   const [selected, setSelected] = useState<Reservation | null>(null);
+  // The form and the detail open below the list, so bring them into view when they open.
+  const formRef = useRef<HTMLElement>(null);
+  const detailRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (showCreate) formRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, [showCreate]);
+  useEffect(() => {
+    if (selected) detailRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, [selected]);
+  const yardLocations = useLocations(session.token, fromSiteId);
+  const itemName = useItemNames(session.token, [
+    ...reservations.flatMap((r) => r.lines.map((l) => l.itemId)),
+    ...(selected?.lines.map((l) => l.itemId) ?? []),
+  ]);
   const [detailLoading, setDetailLoading] = useState(false);
   const [actionLoading, setActionLoading] = useState(false);
 
@@ -87,7 +113,7 @@ export function ReservationsPage() {
 
   function updateLine(
     index: number,
-    field: keyof DraftLine,
+    field: Exclude<keyof DraftLine, "item">,
     value: string,
   ) {
     setLines((current) =>
@@ -224,19 +250,21 @@ export function ReservationsPage() {
       <header className="page-header">
         <div>
           <h1>Reservations</h1>
-          <p>Manage stock reserved for projects at your yards.</p>
+          <p>Stock held at a yard for a builder's project. It can't be sold or sent elsewhere, and is released automatically after 15 days.</p>
         </div>
 
-        <button
-          className="button-primary"
-          onClick={() => {
-            setShowCreate(true);
-            setSelected(null);
-            setFormError("");
-          }}
-        >
-          + Create reservation
-        </button>
+        {canReserve && (
+          <button
+            className="button-primary"
+            onClick={() => {
+              setShowCreate(true);
+              setSelected(null);
+              setFormError("");
+            }}
+          >
+            + Create reservation
+          </button>
+        )}
       </header>
 
       <div className="reservation-stats">
@@ -303,8 +331,8 @@ export function ReservationsPage() {
               <thead>
                 <tr>
                   <th>Reservation</th>
-                  <th>Project ID</th>
-                  <th>Yard ID</th>
+                  <th>Project</th>
+                  <th>Yard</th>
                   <th>Items</th>
                   <th>Created</th>
                   <th>Expires</th>
@@ -315,29 +343,25 @@ export function ReservationsPage() {
               <tbody>
                 {reservations.map((reservation) => (
                   <tr key={reservation.id}>
-                    <td>#{reservation.id}</td>
-                    <td>{reservation.projectId}</td>
-                    <td>{reservation.fromSiteId}</td>
-                    <td>{reservation.lines?.length ?? 0}</td>
-                    <td>{formatDate(reservation.createdAt)}</td>
-                    <td>{formatDate(reservation.reservationExpiresAt)}</td>
-                    <td>
+                    <td data-label="Reservation">#{reservation.id}</td>
+                    <td data-label="Project">{reservation.projectId}</td>
+                    <td data-label="Yard">{siteName(reservation.fromSiteId)}</td>
+                    <td data-label="Items">{reservation.lines?.length ?? 0}</td>
+                    <td data-label="Created">{formatDate(reservation.dispatchedAt)}</td>
+                    <td data-label="Expires">{formatDate(reservation.reservationExpiresAt)}</td>
+                    <td data-label="Status">
                       <span className={reservation.active ? "status-active" : "status-expired"}>
                         {reservation.active ? "Active" : "Expired / released"}
                       </span>
                     </td>
-                    <td>
-                      {reservation.active ? (
-                        <button
-                          className="button-small"
-                          onClick={() => void openDetails(reservation.id)}
-                          disabled={detailLoading}
-                        >
-                          View
-                        </button>
-                      ) : (
-                        <span>—</span>
-                      )}
+                    <td data-label="Action">
+                      <button
+                        className="button-small"
+                        onClick={() => void openDetails(reservation.id)}
+                        disabled={detailLoading}
+                      >
+                        View
+                      </button>
                     </td>
                   </tr>
                 ))}
@@ -348,7 +372,7 @@ export function ReservationsPage() {
       </section>
 
       {showCreate && (
-        <section className="panel reservation-form-panel">
+        <section className="panel reservation-form-panel" ref={formRef}>
           <div className="panel-header">
             <div>
               <h2>Create reservation</h2>
@@ -372,24 +396,26 @@ export function ReservationsPage() {
           <form onSubmit={handleCreate}>
             <div className="reservation-form-grid">
               <label className="field">
-                <span>Project ID *</span>
+                <span>Project *</span>
                 <input
                   value={projectId}
                   onChange={(event) => setProjectId(event.target.value)}
-                  placeholder="Enter project ID"
+                  placeholder="e.g. Saravanampatti, 120 flats"
                   required
                 />
               </label>
 
-              <label className="field">
-                <span>Source yard ID *</span>
-                <input
-                  value={fromSiteId}
-                  onChange={(event) => setFromSiteId(event.target.value)}
-                  placeholder="Enter yard UUID"
-                  required
-                />
-              </label>
+              <SiteSelect
+                label="Yard holding the stock *"
+                sites={sites}
+                kinds={["YARD"]}
+                value={fromSiteId}
+                onChange={(id) => {
+                  setFromSiteId(id);
+                  setLines((current) => current.map((l) => ({ ...l, fromLocationId: "" })));
+                }}
+                required
+              />
             </div>
 
             <h3>Stock lines</h3>
@@ -410,29 +436,25 @@ export function ReservationsPage() {
                 </div>
 
                 <div className="reservation-form-grid">
-                  <label className="field">
-                    <span>Item ID *</span>
-                    <input
-                      value={line.itemId}
-                      onChange={(event) =>
-                        updateLine(index, "itemId", event.target.value)
-                      }
-                      placeholder="Item UUID"
-                      required
-                    />
-                  </label>
+                  <ItemSearchSelect
+                    label="Item *"
+                    token={session.token}
+                    value={line.item}
+                    onChange={(item) =>
+                      setLines((current) =>
+                        current.map((l, i) => (i === index ? { ...l, item, itemId: item?.id ?? "" } : l)),
+                      )
+                    }
+                    required
+                  />
 
-                  <label className="field">
-                    <span>Location ID *</span>
-                    <input
-                      value={line.fromLocationId}
-                      onChange={(event) =>
-                        updateLine(index, "fromLocationId", event.target.value)
-                      }
-                      placeholder="Yard location UUID"
-                      required
-                    />
-                  </label>
+                  <LocationSelect
+                    label="Where it is in the yard *"
+                    locations={yardLocations}
+                    value={line.fromLocationId}
+                    onChange={(id) => updateLine(index, "fromLocationId", id)}
+                    required
+                  />
 
                   <label className="field">
                     <span>Length (mm)</span>
@@ -449,7 +471,7 @@ export function ReservationsPage() {
                   </label>
 
                   <label className="field">
-                    <span>Quantity *</span>
+                    <span>Quantity{line.item ? ` (${line.item.baseUnit})` : ""} *</span>
                     <input
                       type="number"
                       min="0.001"
@@ -517,7 +539,7 @@ export function ReservationsPage() {
       )}
 
       {selected && (
-        <section className="panel reservation-detail">
+        <section className="panel reservation-detail" ref={detailRef}>
           <div className="panel-header">
             <div>
               <h2>Reservation #{selected.id}</h2>
@@ -533,12 +555,12 @@ export function ReservationsPage() {
 
           <div className="reservation-detail-grid">
             <div>
-              <span>Source yard</span>
-              <strong>{selected.fromSiteId}</strong>
+              <span>Yard</span>
+              <strong>{siteName(selected.fromSiteId)}</strong>
             </div>
             <div>
               <span>Created</span>
-              <strong>{formatDate(selected.createdAt)}</strong>
+              <strong>{formatDate(selected.dispatchedAt)}</strong>
             </div>
             <div>
               <span>Expires</span>
@@ -546,7 +568,9 @@ export function ReservationsPage() {
             </div>
             <div>
               <span>Status</span>
-              <strong>{selected.active ? "Active" : "Expired"}</strong>
+              <strong>
+                {selected.active ? "Active" : selected.releasedAt ? `Released ${formatDate(selected.releasedAt)}` : "Expired"}
+              </strong>
             </div>
           </div>
 
@@ -555,8 +579,7 @@ export function ReservationsPage() {
             <table className="item-table">
               <thead>
                 <tr>
-                  <th>Item ID</th>
-                  <th>Location ID</th>
+                  <th>Item</th>
                   <th>Length</th>
                   <th>Original quantity</th>
                   <th>Remaining reserved</th>
@@ -566,21 +589,25 @@ export function ReservationsPage() {
               <tbody>
                 {selected.lines.map((line) => (
                   <tr key={line.id}>
-                    <td>{line.itemId}</td>
-                    <td>{line.fromLocationId}</td>
-                    
-                    <td>{line.lengthMm || "—"}</td>
-                    <td>{line.qty}</td>
-                    <td>{line.reservedQty}</td>
-                    <td>{line.pieces ?? "—"}</td>
+                    <td data-label="Item">{itemName(line.itemId)}</td>
+                    <td data-label="Length">{line.lengthMm || "—"}</td>
+                    <td data-label="Original quantity">{line.qty}</td>
+                    <td data-label="Remaining reserved">{line.reservedQty}</td>
+                    <td data-label="Pieces">{line.pieces ?? "—"}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
 
-          {selected.active && (
+          {selected.active && canReserve && (
             <div className="reservation-form-actions">
+              <button
+                className="button-secondary"
+                onClick={() => navigate("/transfers", { state: { reservation: selected } })}
+              >
+                Take a load
+              </button>
               <button
                 className="button-primary"
                 disabled={actionLoading}

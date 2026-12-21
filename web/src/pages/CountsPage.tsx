@@ -1,6 +1,8 @@
 
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { useSession } from "../app/session";
+import { ItemSearchSelect } from "../components/pickers";
+import { useItemNames, useLocations, useSites } from "../lib/lookups";
 import {
   ApiError,
   fetchCounts,
@@ -11,7 +13,6 @@ import {
   approveCount,
   rejectCount,
   postCount,
-  fetchItems,
   fetchLocations,
   fetchFacets,
   type CountSummary,
@@ -42,6 +43,7 @@ function formatQty(value: string | number | null | undefined): string {
 }
 
 type LineDraft = {
+  item: ItemSummary | null;
   itemId: string;
   locationId: string;
   grade: StockGrade;
@@ -51,6 +53,7 @@ type LineDraft = {
 };
 
 const emptyLine = (): LineDraft => ({
+  item: null,
   itemId: "",
   locationId: "",
   grade: "GOOD",
@@ -61,6 +64,10 @@ const emptyLine = (): LineDraft => ({
 
 export function CountsPage() {
   const { session } = useSession();
+  const { sites: companySites, siteName } = useSites(session.token);
+  // An Administrator may count anywhere; everyone else at their own sites.
+  const countSites =
+    session.user.role === "ADMINISTRATOR" ? companySites.filter((s) => s.kind !== "TRANSIT") : session.user.sites;
 
   const [counts, setCounts] = useState<CountSummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -85,7 +92,6 @@ export function CountsPage() {
     categoryId: "",
   });
 
-  const [items, setItems] = useState<ItemSummary[]>([]);
   const [locations, setLocations] = useState<StockLocation[]>([]);
   const [categories, setCategories] = useState<Array<{ id: string; name: string }>>([]);
   const [catalogLoading, setCatalogLoading] = useState(false);
@@ -150,14 +156,10 @@ export function CountsPage() {
       setCatalogLoading(true);
 
       try {
-        const [itemResult, facetResult] = await Promise.all([
-          fetchItems(session.token, { limit: 200 }),
-          fetchFacets(session.token),
-        ]);
+        const facetResult = await fetchFacets(session.token);
 
         if (!active) return;
 
-        setItems(itemResult.items.filter((item) => item.active));
         setCategories(facetResult.categories);
       } catch (err) {
         if (active) {
@@ -260,7 +262,7 @@ export function CountsPage() {
     }
   }
 
-  const selectedItem = items.find((item) => item.id === lineDraft.itemId);
+  const selectedItem = lineDraft.item;
 
   async function handleAddLine(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -379,6 +381,8 @@ export function CountsPage() {
   );
 
   const currentCount = selected?.count;
+  const detailLocations = useLocations(session.token, currentCount?.siteId ?? "");
+  const itemName = useItemNames(session.token, selected?.lines.map((l) => l.itemId) ?? []);
   const isOwnCount = currentCount?.countedBy === session.user.id;
   const canEnterLines =
     selected?.view === "counter" &&
@@ -393,11 +397,10 @@ export function CountsPage() {
     currentCount?.status === "SUBMITTED" &&
     !isOwnCount;
 
-  const selectedSiteName = (siteId: string) =>
-    session.user.sites.find((site) => site.id === siteId)?.name ?? siteId;
+  const selectedSiteName = (siteId: string) => siteName(siteId);
 
   const selectedLocationName = (locationId: string | null) =>
-    locations.find((location) => location.id === locationId)?.code ??
+    detailLocations.find((location) => location.id === locationId)?.code ??
     locationId ??
     "—";
 
@@ -447,7 +450,7 @@ export function CountsPage() {
                   }
                 >
                   <option value="">Select site</option>
-                  {session.user.sites.map((site) => (
+                  {countSites.map((site) => (
                     <option key={site.id} value={site.id}>
                       {site.name} ({site.code})
                     </option>
@@ -566,8 +569,8 @@ export function CountsPage() {
         ) : visibleCounts.length === 0 ? (
           <p>No stock counts found.</p>
         ) : (
-          <div className="table-wrap">
-            <table>
+          <div className="table-scroll">
+            <table className="item-table">
               <thead>
                 <tr>
                   <th>Count ID</th>
@@ -581,22 +584,22 @@ export function CountsPage() {
               <tbody>
                 {visibleCounts.map((count) => (
                   <tr key={count.id}>
-                    <td>{count.id}</td>
-                    <td>{selectedSiteName(count.siteId)}</td>
-                    <td>
+                    <td data-label="Count ID">{count.id}</td>
+                    <td data-label="Site">{selectedSiteName(count.siteId)}</td>
+                    <td data-label="Scope">
                       {count.scope === "LOCATION"
                         ? "Location"
                         : "Category"}
                     </td>
-                    <td>
+                    <td data-label="Status">
                       <span
                         className={`transfer-status status-${count.status.toLowerCase()}`}
                       >
                         {count.status}
                       </span>
                     </td>
-                    <td>{formatDate(count.createdAt)}</td>
-                    <td>
+                    <td data-label="Created">{formatDate(count.createdAt)}</td>
+                    <td data-label="Action">
                       <button
                         className="button-secondary"
                         onClick={() => void openDetails(count.id)}
@@ -669,46 +672,20 @@ export function CountsPage() {
 
               <form onSubmit={handleAddLine}>
                 <div className="reservation-form-grid">
-                  <label>
-                    Item
-                    <select
-                      required
-                      value={lineDraft.itemId}
-                      disabled={catalogLoading}
-                      onChange={(event) => {
-                        const item = items.find(
-                          (entry) => entry.id === event.target.value,
-                        );
-                        setLineDraft((current) => ({
-                          ...current,
-                          itemId: event.target.value,
-                          lengthMm:
-                            item?.lengthMm != null
-                              ? String(item.lengthMm)
-                              : "",
-                        }));
-                      }}
-                    >
-                      <option value="">
-                        {catalogLoading ? "Loading items..." : "Select item"}
-                      </option>
-                      {items
-                        .filter(
-                          (item) =>
-                            currentCount.scope !== "CATEGORY" ||
-                            categories.some(
-                              (category) =>
-                                category.id === currentCount.categoryId &&
-                                category.name === item.category,
-                            ),
-                        )
-                        .map((item) => (
-                          <option key={item.id} value={item.id}>
-                            {item.code} - {item.name}
-                          </option>
-                        ))}
-                    </select>
-                  </label>
+                  <ItemSearchSelect
+                    label="Item"
+                    token={session.token}
+                    value={lineDraft.item}
+                    onChange={(item) =>
+                      setLineDraft((current) => ({
+                        ...current,
+                        item,
+                        itemId: item?.id ?? "",
+                        lengthMm: item?.lengthMm != null ? String(item.lengthMm) : "",
+                      }))
+                    }
+                    required
+                  />
 
                   <label>
                     Location
@@ -826,8 +803,8 @@ export function CountsPage() {
           {selected.lines.length === 0 ? (
             <p>No count lines have been entered.</p>
           ) : (
-            <div className="table-wrap">
-              <table>
+            <div className="table-scroll">
+              <table className="item-table">
                 <thead>
                   <tr>
                     <th>Item</th>
@@ -847,19 +824,18 @@ export function CountsPage() {
                 <tbody>
                   {selected.lines.map((line) => (
                     <tr key={line.id}>
-                      <td>
-                        {items.find((item) => item.id === line.itemId)?.code ??
-                          line.itemId}
+                      <td data-label="Item">
+                        {itemName(line.itemId)}
                       </td>
-                      <td>{selectedLocationName(line.locationId)}</td>
-                      <td>{line.grade}</td>
-                      <td>{line.lengthMm ?? "—"}</td>
-                      <td>{formatQty(line.countedQty)}</td>
-                      <td>{line.countedPieces ?? "—"}</td>
+                      <td data-label="Location">{selectedLocationName(line.locationId)}</td>
+                      <td data-label="Grade">{line.grade}</td>
+                      <td data-label="Length">{line.lengthMm ?? "—"}</td>
+                      <td data-label="Counted qty">{formatQty(line.countedQty)}</td>
+                      <td data-label="Pieces">{line.countedPieces ?? "—"}</td>
                       {selected.view === "review" && (
                         <>
-                          <td>{formatQty(line.expectedQty)}</td>
-                          <td>{formatQty(line.varianceQty)}</td>
+                          <td data-label="Expected qty">{formatQty(line.expectedQty)}</td>
+                          <td data-label="Variance">{formatQty(line.varianceQty)}</td>
                         </>
                       )}
                     </tr>
@@ -872,16 +848,12 @@ export function CountsPage() {
           {selected.view === "review" && (
             <div className="transfer-detail-grid" style={{ marginTop: 20 }}>
               <div>
-                <span>Total expected quantity</span>
-                <strong>{formatQty(selected.totals.expectedQty)}</strong>
+                <span>Lines counted</span>
+                <strong>{selected.totals.lines}</strong>
               </div>
               <div>
-                <span>Total counted quantity</span>
-                <strong>{formatQty(selected.totals.countedQty)}</strong>
-              </div>
-              <div>
-                <span>Total variance</span>
-                <strong>{formatQty(selected.totals.varianceQty)}</strong>
+                <span>Lines with a difference</span>
+                <strong>{selected.totals.linesWithVariance}</strong>
               </div>
             </div>
           )}
@@ -917,7 +889,7 @@ export function CountsPage() {
               </>
             )}
 
-            {currentCount.status === "APPROVED" && (
+            {currentCount.status === "APPROVED" && selected.view === "review" && !isOwnCount && (
               <button
                 className="button-primary"
                 onClick={() => void handlePost()}

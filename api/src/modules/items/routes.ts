@@ -45,6 +45,14 @@ const ListItemsQuerySchema = z.object({
   search: z.string().trim().max(100).optional(),
   categoryId: Id.optional(),
   brandId: Id.optional(),
+  /** Comma-separated item ids, so a screen can show names for the items on a transfer or reservation. */
+  ids: z
+    .string()
+    .trim()
+    .max(4000)
+    .transform((v) => v.split(",").map((id) => id.trim()).filter(Boolean))
+    .pipe(z.array(Id).max(100))
+    .optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
   offset: z.coerce.number().int().min(0).max(100_000).default(0),
 });
@@ -130,9 +138,10 @@ export function createItemsRouter(deps: ItemsRouterDeps): Router {
       return;
     }
     const companyId = companyOf(res) as string;
-    const { search, categoryId, brandId, limit, offset } = parsed.data;
+    const { search, categoryId, brandId, ids, limit, offset } = parsed.data;
     const where = {
       companyId,
+      ...(ids ? { id: { in: ids } } : {}),
       ...(categoryId ? { categoryId } : {}),
       ...(brandId ? { brandId } : {}),
       ...(search
@@ -181,6 +190,23 @@ export function createItemsRouter(deps: ItemsRouterDeps): Router {
     }));
     res.json({ items, total, limit, offset });
   };
+  // The company's sites, for pickers. Everyone may see every site (BRD R2); acting stays per site.
+  router.get("/sites", signedIn, async (_req: Request, res: Response, next: NextFunction) => {
+    const companyId = companyOf(res) as string;
+    try {
+      const sites = await withCompany(deps.prisma as PrismaClient, companyId, (tx) =>
+        tx.site.findMany({
+          where: { companyId, active: true },
+          select: { id: true, code: true, name: true, kind: true, hasWeighbridge: true },
+          orderBy: [{ kind: "asc" }, { name: "asc" }],
+        }),
+      ).catch(rethrow);
+      res.json({ sites });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.get("/items", signedIn, listItems);
   router.get("/products", signedIn, listItems);
 
