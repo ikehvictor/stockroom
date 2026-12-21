@@ -111,6 +111,7 @@ function makeApp() {
     probes: { database: () => adminPrisma.$queryRaw`SELECT 1`, redis: () => redis.ping() },
     receiving: { prisma: appPrisma, authenticate, onStockChanged: (events) => void stockEvents.push(...events) },
     ledger: { prisma: appPrisma, authenticate },
+    items: { prisma: appPrisma, authenticate },
   });
 }
 
@@ -324,6 +325,14 @@ describe("Receiving against a purchase order", () => {
     const manager = await receiveAs(a.tokens.showroomManager);
     expect(manager.status).toBe(403);
     expect(manager.body.error).toBe("site_not_authorized");
+  });
+
+  it("lists only the company's own suppliers, for raising an order", async () => {
+    const mine = await request(app).get("/api/v1/suppliers").set(auth(a.tokens.purchase));
+    expect(mine.status).toBe(200);
+    const ids = mine.body.suppliers.map((x: { id: string }) => x.id);
+    expect(ids).toContain(a.supplierId);
+    expect(ids).not.toContain(b.supplierId);
   });
 
   it("keeps each company's orders to itself", async () => {
