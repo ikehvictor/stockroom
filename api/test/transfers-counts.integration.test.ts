@@ -313,6 +313,12 @@ describe("transfers and counts on a real database", () => {
       const hidden = await availability(item.id);
       expect(hidden.status).toBe(403);
       expect(hidden.body.error).toBe("own_count_in_progress");
+      // Nor through reserving, or through the numbers in a refused sale.
+      const tryReserve = await reserve(tokens.yard, item.id, 1_000_000);
+      expect(tryReserve.status).toBe(403);
+      expect(JSON.stringify(tryReserve.body)).not.toContain("physical");
+      const refused = await issue(item.id, "-9");
+      expect(refused.body).toMatchObject({ error: "stock_reserved", details: { reserved: null, unreserved: null } });
       await api(tokens.admin).post(`/counts/${count.body.id}/lines`).catch(() => undefined);
       await adminPrisma.count.update({ where: { id_companyId: { id: count.body.id, companyId: fixture.companyA.companyId } }, data: { status: "REJECTED" } });
     });

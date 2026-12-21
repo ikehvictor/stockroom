@@ -309,6 +309,7 @@ export interface ReservationLine {
   id: number;
   itemId: string;
   fromLocationId: string;
+  grade: StockGrade;
   lengthMm: number;
   qty: string | number;
   reservedQty: string | number;

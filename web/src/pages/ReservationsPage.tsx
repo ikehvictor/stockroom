@@ -18,7 +18,11 @@ import {
 
 
 
+let nextLineKey = 0;
+
 interface DraftLine {
+  /** Stays the same while the line exists, so removing a line never relabels the others. */
+  key: number;
   item: ItemSummary | null;
   itemId: string;
   fromLocationId: string;
@@ -28,6 +32,7 @@ interface DraftLine {
 }
 
 const emptyLine = (): DraftLine => ({
+  key: nextLineKey++,
   item: null,
   itemId: "",
   fromLocationId: "",
@@ -421,7 +426,7 @@ export function ReservationsPage() {
             <h3>Stock lines</h3>
 
             {lines.map((line, index) => (
-              <div className="reservation-line" key={index}>
+              <div className="reservation-line" key={line.key}>
                 <div className="reservation-line-heading">
                   <strong>Item {index + 1}</strong>
                   {lines.length > 1 && (

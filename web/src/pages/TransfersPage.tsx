@@ -42,7 +42,11 @@ const SHORT_REASONS: Array<[string, string]> = [
   ["OTHER", "Other (add a note)"],
 ];
 
+let nextLineKey = 0;
+
 type DispatchLineDraft = {
+  /** Stays the same while the line exists, so removing a line never relabels the others. */
+  key: number;
   item: ItemSummary | null;
   itemId: string;
   reservationLineId?: number;
@@ -55,6 +59,7 @@ type DispatchLineDraft = {
 };
 
 const emptyDispatchLine = (): DispatchLineDraft => ({
+  key: nextLineKey++,
   item: null,
   itemId: "",
   unit: "",
@@ -80,6 +85,7 @@ function linesFromReservation(r: Reservation): DispatchLineDraft[] {
     .map((l) => ({
       ...emptyDispatchLine(),
       itemId: l.itemId,
+      grade: l.grade ?? "GOOD",
       reservationLineId: l.id,
       qty: String(l.reservedQty),
       lengthMm: l.lengthMm ? String(l.lengthMm) : "",
@@ -112,6 +118,18 @@ export function TransfersPage() {
   );
   const [reservationId, setReservationId] = useState<number | null>(fromReservation?.id ?? null);
   const sourceLocations = useLocations(session.token, dispatchForm.fromSiteId);
+
+  // The reservation came in the page's history entry; drop it from there, so a refresh or
+  // coming Back later starts a normal transfer instead of an old reservation's load.
+  useEffect(() => {
+    if (fromReservation) navigate("/transfers", { replace: true, state: null });
+  }, [fromReservation, navigate]);
+
+  function leaveReservationMode() {
+    setReservationId(null);
+    setDispatchLines([emptyDispatchLine()]);
+    setDispatchForm((f) => ({ ...f, fromSiteId: "" }));
+  }
 
   // Receive form
   const [showReceiveForm, setShowReceiveForm] = useState(false);
@@ -375,7 +393,10 @@ export function TransfersPage() {
 
         <button
           className="button-primary"
-          onClick={() => setShowDispatchForm((value) => !value)}
+          onClick={() => {
+            if (showDispatchForm && reservationId !== null) leaveReservationMode();
+            setShowDispatchForm((value) => !value);
+          }}
         >
           {showDispatchForm ? "Cancel dispatch" : "+ New transfer"}
         </button>
@@ -482,7 +503,7 @@ export function TransfersPage() {
 
             {dispatchLines.map((line, index) => (
               <div
-                key={index}
+                key={line.key}
                 className="reservation-form-grid"
                 style={{
                   padding: 16,
@@ -575,6 +596,7 @@ export function TransfersPage() {
                   Grade
                   <select
                     value={line.grade}
+                    disabled={line.reservationLineId !== undefined}
                     onChange={(e) =>
                       setDispatchLines((current) =>
                         current.map((item, i) =>
@@ -601,6 +623,7 @@ export function TransfersPage() {
                     min="1"
                     step="1"
                     value={line.lengthMm}
+                    disabled={line.reservationLineId !== undefined}
                     onChange={(e) =>
                       setDispatchLines((current) =>
                         current.map((item, i) =>
@@ -643,18 +666,20 @@ export function TransfersPage() {
             ))}
 
             <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
-              <button
-                type="button"
-                className="button-secondary"
-                onClick={() =>
-                  setDispatchLines((current) => [
-                    ...current,
-                    emptyDispatchLine(),
-                  ])
-                }
-              >
-                + Add another item
-              </button>
+              {reservationId === null && (
+                <button
+                  type="button"
+                  className="button-secondary"
+                  onClick={() =>
+                    setDispatchLines((current) => [
+                      ...current,
+                      emptyDispatchLine(),
+                    ])
+                  }
+                >
+                  + Add another item
+                </button>
+              )}
 
               <button
                 type="submit"

@@ -1430,6 +1430,23 @@ export async function createReservation(
       });
     }
 
+    // The availability error shows the system figure, so someone counting this stock can't reserve it.
+    const scopes = await loadBlindScopes(tx, { companyId: actor.companyId, userId: actor.id });
+    if (scopes.length > 0) {
+      const cats = await tx.item.findMany({
+        where: { companyId: actor.companyId, id: { in: lines.map((l) => l.itemId) } },
+        select: { id: true, categoryId: true },
+      });
+      const catOf = new Map(cats.map((c) => [c.id, c.categoryId]));
+      if (
+        lines.some((l) =>
+          isBucketBlinded(scopes, { siteId: yard.id, locationId: l.fromLocationId, categoryId: catOf.get(l.itemId) ?? "" }),
+        )
+      ) {
+        throw new TransferError(403, "own_count_in_progress", "You are counting this stock, so you can't reserve it until your count is decided");
+      }
+    }
+
     await repo.assertAvailable(
       tx,
       lines.map((l) => ({

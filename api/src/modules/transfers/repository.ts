@@ -1,3 +1,4 @@
+import { bucketKey } from "../ledger/service.js";
 import { Prisma, SiteKind, TransferStatus, type StockGrade } from "../../generated/prisma/client.js";
 
 /**
@@ -475,8 +476,9 @@ export async function lockBuckets(
   }
   // Also take the row lock the ledger takes before it moves stock, so a sale or dispatch
   // at the same moment waits for this reservation (and the reverse).
+  const ledgerOrder = (k: BucketKey) => bucketKey(k.itemId, k.siteId, k.locationId, k.grade, k.lengthMm);
   for (const k of [...new Map(keys.map((key) => [bucketId(key), key])).values()].sort((a, b) =>
-    bucketId(a).localeCompare(bucketId(b)),
+    ledgerOrder(a).localeCompare(ledgerOrder(b)),
   )) {
     await tx.$queryRaw`
       SELECT 1 FROM "stock_balance"

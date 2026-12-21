@@ -78,8 +78,21 @@ export function ItemSearchSelect(props: {
   disabled?: boolean;
 }) {
   const listId = useId();
-  const [text, setText] = useState(props.value ? `${props.value.code} · ${props.value.name}` : "");
+  const label = (i: ItemSummary) => `${i.code} · ${i.name}`;
+  const [text, setText] = useState(props.value ? label(props.value) : "");
   const [found, setFound] = useState<ItemSummary[]>([]);
+  // When the screen changes the chosen item itself (for example clears it after saving),
+  // show that instead of what was last typed. Changes this box made are left alone.
+  const valueId = props.value?.id ?? null;
+  const [seenId, setSeenId] = useState(valueId);
+  const [emittedId, setEmittedId] = useState(valueId);
+  if (valueId !== seenId) {
+    setSeenId(valueId);
+    if (valueId !== emittedId) {
+      setEmittedId(valueId);
+      setText(props.value ? label(props.value) : "");
+    }
+  }
 
   useEffect(() => {
     const search = text.trim();
@@ -109,7 +122,8 @@ export function ItemSearchSelect(props: {
         onChange={(e) => {
           const next = e.target.value;
           setText(next);
-          const picked = found.find((i) => `${i.code} · ${i.name}` === next) ?? null;
+          const picked = found.find((i) => label(i) === next) ?? null;
+          setEmittedId(picked?.id ?? null);
           props.onChange(picked);
         }}
       />

@@ -209,7 +209,8 @@ function formatMovement(movement: MovementRecord): MovementDTO {
   };
 }
 
-function bucketKey(
+/** The order every stock row lock is taken in. Exported so reservations lock in the same order. */
+export function bucketKey(
   itemId: string,
   siteId: string,
   locationId: string,
@@ -632,12 +633,18 @@ export async function postMovement(
     if (bucket.deltaQty.isNegative() && input.type !== MovementType.COUNT_ADJUST) {
       const reserved = await reservedQtyFor(tx, ctx.companyId, bucket);
       if (nextQty.lt(reserved)) {
+        // Reserved and unreserved together give the system figure, which a counter must not see.
+        const blind = isBucketBlinded(await loadBlindScopes(tx, ctx), {
+          siteId: bucket.siteId,
+          locationId: bucket.locationId,
+          categoryId: itemById.get(bucket.itemId)!.categoryId,
+        });
         throw new LedgerError(409, "stock_reserved", "Part of this stock is reserved for a project", {
           itemId: bucket.itemId,
           siteId: bucket.siteId,
           locationId: bucket.locationId,
-          reserved: reserved.toFixed(),
-          unreserved: Decimal.max(currentQty.minus(reserved), 0).toFixed(),
+          reserved: blind ? null : reserved.toFixed(),
+          unreserved: blind ? null : Decimal.max(currentQty.minus(reserved), 0).toFixed(),
           requested: bucket.deltaQty.neg().toFixed(),
         });
       }
