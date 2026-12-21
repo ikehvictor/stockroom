@@ -5,7 +5,6 @@ import {
   TransferError,
   type CloseTransferInput,
   type CreateStockRequestInput,
-  type DispatchTransferInput,
   type InTransitQuery,
   type ListStockRequestsInput,
   type ListTransfersInput,
@@ -50,6 +49,7 @@ const nonNegativeQtySchema = z.union([z.string().trim().min(1), z.number().min(0
 const DispatchLineSchema = z
   .object({
     itemId: idSchema,
+    reservationLineId: z.number().int().positive().optional(),
     unit: unitSchema, // any unit the item allows (R27); service converts to the base unit
     qty: positiveQtySchema,
     pieces: z.number().int().min(1).optional(), // required for steel (R28); service checks
@@ -58,35 +58,47 @@ const DispatchLineSchema = z
     locationId: idSchema.optional(), // source location; service defaults to MAIN
   })
   .strict();
+  export type DispatchLineInput = z.infer<typeof DispatchLineSchema>;
 
 const DispatchTransferSchema = z
   .object({
     fromSiteId: idSchema,
     toSiteId: idSchema,
+    reservationId: z.number().int().positive().optional(),
     truckNo: z.string().trim().toUpperCase().min(3).max(20),
     driver: textSchema(80),
-    slipNo: textSchema(40).optional(), // weighbridge slip (R17)
-    weightOutKg: positiveQtySchema.optional(), // R30, steel on a weighed truck
+    slipNo: textSchema(40).optional(),
+    weightOutKg: positiveQtySchema.optional(),
     lines: z.array(DispatchLineSchema).min(1).max(MAX_LINES_PER_REQUEST),
   })
-  .strict()
-  .superRefine((value, ctx) => {
-    if (value.fromSiteId === value.toSiteId) {
-      ctx.addIssue({ code: "custom", path: ["toSiteId"], message: "From and to site must be different" });
+  .superRefine((data, ctx) => {
+    const hasReservationLines = data.lines.some(
+      (line) => line.reservationLineId !== undefined,
+    );
+
+    const hasNormalLines = data.lines.some(
+      (line) => line.reservationLineId === undefined,
+    );
+
+    if (data.reservationId === undefined && hasReservationLines) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["reservationId"],
+        message: "reservationId is required when reservationLineId is provided",
+      });
     }
-    const seen = new Set<string>();
-    value.lines.forEach((line, index) => {
-      const key = [line.itemId, line.grade ?? StockGrade.GOOD, line.lengthMm ?? 0, line.locationId ?? ""].join("|");
-      if (seen.has(key)) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["lines", index, "itemId"],
-          message: "Same item, grade, length and location appears twice",
-        });
-      }
-      seen.add(key);
-    });
-  });
+
+    if (data.reservationId !== undefined && hasNormalLines) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["lines"],
+        message: "All dispatch lines must reference reservation lines when reservationId is provided",
+      });
+    }
+  })
+  .strict();
+
+export type DispatchTransferInput = z.infer<typeof DispatchTransferSchema>;
 
 const ReceiveLineSchema = z
   .object({
@@ -320,3 +332,187 @@ export function parseListStockRequestsQuery(query: unknown): ListStockRequestsIn
   }
   return parsed.data;
 }
+/* ========================================================================== */
+/* Reservation schemas (part of the transfers module)                          */
+/*                                                                            */
+/* PASTE at the bottom of transfers/validator.ts, REPLACING any reservation    */
+/* schemas you added earlier. If `z` is already imported there, keep one       */
+/* import. Ids are uuid strings, matching your schema.                         */
+/* ========================================================================== */
+
+
+const uuidString = z.string().uuid();
+
+// Decimal(14,3): reject more than 3 decimal places.
+const reservationQty = z
+  .number()
+  .positive()
+  .max(1_000_000_000)
+  .refine(
+    (n) => Math.abs(n * 1000 - Math.round(n * 1000)) < 1e-6,
+    { message: "At most 3 decimal places" },
+  );
+
+const stockGrade = z.enum(["GOOD", "SECONDS", "SCRAP"]);
+
+/* -------------------------------------------------------------------------- */
+/* Create reservation                                                         */
+/* -------------------------------------------------------------------------- */
+
+export const createReservationSchema = z.object({
+  projectId: z.string().trim().min(1).max(100),
+  fromSiteId: uuidString,
+
+  lines: z
+    .array(
+      z.object({
+        itemId: uuidString,
+
+        // Actual physical stock location in the source yard.
+        fromLocationId: uuidString,
+
+        grade: stockGrade.default("GOOD"),
+
+        // 0 means this item has no length.
+        lengthMm: z
+          .number()
+          .int()
+          .positive()
+          .nullish()
+          .transform((v) => v ?? 0),
+
+        qty: reservationQty,
+
+        pieces: z
+          .number()
+          .int()
+          .nonnegative()
+          .nullish()
+          .transform((v) => v ?? null),
+      }),
+    )
+    .min(1)
+    .max(100),
+});
+
+export type CreateReservationInput = z.infer<
+  typeof createReservationSchema
+>;
+
+/* -------------------------------------------------------------------------- */
+/* List reservations                                                           */
+/* -------------------------------------------------------------------------- */
+
+export const listReservationsSchema = z.object({
+  state: z.enum(["active", "expired", "all"]).default("active"),
+  projectId: z.string().trim().min(1).max(100).optional(),
+});
+
+export type ListReservationsQuery = z.infer<
+  typeof listReservationsSchema
+>;
+
+/* -------------------------------------------------------------------------- */
+/* Stock availability                                                          */
+/* -------------------------------------------------------------------------- */
+
+export const availabilitySchema = z.object({
+  itemId: uuidString,
+  fromSiteId: uuidString,
+
+  // Exact stock location is required for bucket-level availability.
+  locationId: uuidString,
+
+  grade: stockGrade.default("GOOD"),
+
+  lengthMm: z.coerce.number().int().positive().optional(),
+});
+
+export type AvailabilityQuery = z.infer<
+  typeof availabilitySchema
+>;
+
+/* -------------------------------------------------------------------------- */
+/* Reservation ID                                                              */
+/* -------------------------------------------------------------------------- */
+
+export const reservationIdSchema = z.object({
+  id: z.coerce.number().int().positive(),
+});
+
+/* -------------------------------------------------------------------------- */
+/* Parsers                                                                     */
+/* -------------------------------------------------------------------------- */
+
+export function parseCreateReservationBody(
+  body: unknown,
+): CreateReservationInput {
+  if (!isPlainObject(body)) {
+    throw new TransferError(
+      400,
+      "invalid_body",
+      "Request body must be a JSON object",
+    );
+  }
+
+  rejectServerManagedFields(body, "Request body");
+
+  const parsed = createReservationSchema.safeParse(body);
+
+  if (!parsed.success) {
+    throw new TransferError(
+      400,
+      "invalid_reservation",
+      firstIssue(parsed.error),
+    );
+  }
+
+  return parsed.data;
+}
+
+export function parseListReservationsQuery(
+  query: unknown,
+): ListReservationsQuery {
+  const parsed = listReservationsSchema.safeParse(query ?? {});
+
+  if (!parsed.success) {
+    throw new TransferError(
+      400,
+      "invalid_query",
+      firstIssue(parsed.error),
+    );
+  }
+
+  return parsed.data;
+}
+
+export function parseReservationId(value: unknown): number {
+  const parsed = reservationIdSchema.safeParse({ id: value });
+
+  if (!parsed.success) {
+    throw new TransferError(
+      400,
+      "invalid_reservation_id",
+      firstIssue(parsed.error),
+    );
+  }
+
+  return parsed.data.id;
+}
+
+export function parseAvailabilityQuery(
+  query: unknown,
+): AvailabilityQuery {
+  const parsed = availabilitySchema.safeParse(query ?? {});
+
+  if (!parsed.success) {
+    throw new TransferError(
+      400,
+      "invalid_query",
+      firstIssue(parsed.error),
+    );
+  }
+
+  return parsed.data;
+}
+

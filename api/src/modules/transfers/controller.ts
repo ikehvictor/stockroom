@@ -5,16 +5,21 @@ import { isDatabaseConnectivityError } from "../auth/errors.js";
 import { LedgerError, type AuthContext, type OnStockChanged } from "../ledger/types.js";
 import {
   closeTransfer as closeTransferService,
+  createReservation as createReservationService,
   createStockRequest as createStockRequestService,
   dispatchTransfer as dispatchTransferService,
   fulfilStockRequest as fulfilStockRequestService,
   getInTransitStock as getInTransitStockService,
+  getReservation as getReservationService,
+  getStockAvailability as getStockAvailabilityService,
   getTransfer as getTransferService,
   getTransferNote as getTransferNoteService,
   listOpenShortfalls as listOpenShortfallsService,
   listStockRequests as listStockRequestsService,
   listTransfers as listTransfersService,
+  listReservations as listReservationsService,
   receiveTransfer as receiveTransferService,
+  releaseReservation as releaseReservationService,
   TransferError,
 } from "./service.js";
 import {
@@ -22,6 +27,10 @@ import {
   parseCreateStockRequestBody,
   parseDispatchBody,
   parseInTransitQuery,
+  parseCreateReservationBody,
+  parseListReservationsQuery,
+  parseReservationId,
+  parseAvailabilityQuery,
   parseListStockRequestsQuery,
   parseListTransfersQuery,
   parseReceiveBody,
@@ -156,6 +165,21 @@ export function createTransferController(prisma: PrismaClient, onStockChanged?: 
   const fulfilStockRequest = handle(async (req, res) => {
     res.json(await fulfilStockRequestService(prisma, actor(res), parseStockRequestId(req.params.id)));
   });
+  const createReservation = handle(async (req, res) => {
+    res.status(201).json(await createReservationService(prisma, actor(res), parseCreateReservationBody(req.body)));
+  });
+  const listReservations = handle(async (req, res) => {
+    res.json(await listReservationsService(prisma, actor(res), parseListReservationsQuery(req.query)));
+  });
+  const getReservation = handle(async (req, res) => {
+    res.json(await getReservationService(prisma, actor(res), parseReservationId(req.params.id)));
+  });
+  const releaseReservation = handle(async (req, res) => {
+    res.json(await releaseReservationService(prisma, actor(res), parseReservationId(req.params.id)));
+  });
+  const getStockAvailability = handle(async (req, res) => {
+    res.json(await getStockAvailabilityService(prisma, actor(res), parseAvailabilityQuery(req.query)));
+  });
 
   return {
     dispatchTransfer,
@@ -169,5 +193,10 @@ export function createTransferController(prisma: PrismaClient, onStockChanged?: 
     createStockRequest,
     listStockRequests,
     fulfilStockRequest,
+    createReservation,
+    listReservations,
+    getReservation,
+    releaseReservation,
+    getStockAvailability,
   };
 }

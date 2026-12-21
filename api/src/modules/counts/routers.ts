@@ -3,6 +3,8 @@ import type { PrismaClient } from "../../generated/prisma/client.js";
 import type { AuthContext, OnStockChanged } from "../ledger/types.js";
 import { createCountController } from "./controller.js";
 import { createCountService } from "./service.js";
+import { UserRole } from "../../generated/prisma/client.js";
+import { withCompany } from "../../lib/with-company.js";
 
 export interface CountsRouterDeps {
   /** Restricted stockroom_app Prisma client. When null, the count routes fail closed. */
@@ -58,8 +60,66 @@ export function createCountsRouter(deps: CountsRouterDeps): Router {
       }),
     ).catch(next);
   };
+const listLocations: RequestHandler = async (req, res, next) => {
+    try {
+      if (!deps.prisma) {
+        res.status(503).json({ error: "database_unavailable" });
+        return;
+      }
 
+      const auth = (res.locals as { auth?: AuthContext }).auth;
+
+      if (!auth) {
+        res.status(401).json({ error: "unauthorized" });
+        return;
+      }
+
+      const siteId =
+        typeof req.query.siteId === "string"
+          ? req.query.siteId.trim()
+          : "";
+
+      if (!siteId) {
+        res.status(400).json({ error: "site_id_required" });
+        return;
+      }
+
+      if (
+        auth.role !== UserRole.ADMINISTRATOR &&
+        !auth.allowedSiteIds?.includes(siteId)
+      ) {
+        res.status(403).json({ error: "site_not_permitted" });
+        return;
+      }
+
+      const locations = await withCompany(
+        deps.prisma,
+        auth.companyId,
+        (tx) =>
+          tx.location.findMany({
+            where: {
+              companyId: auth.companyId,
+              siteId,
+              active: true,
+            },
+            select: {
+              id: true,
+              code: true,
+              siteId: true,
+            },
+            orderBy: {
+              code: "asc",
+            },
+          }),
+      );
+
+      res.json({ locations });
+    } catch (err) {
+      next(err);
+    }
+  };
   // Only the counts paths need a token, so an unknown /api path still answers 404.
+  router.get("/locations", requireAuth, listLocations);
   router.use("/counts", requireAuth);
 
   router.post("/counts", handle("createCount"));

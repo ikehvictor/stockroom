@@ -5,7 +5,7 @@ import { LoginForm } from "./LoginForm";
 
 const session: Session = {
   token: "t",
-  user: { id: "u1", companyId: "c1", name: "Test Admin", login: "test-admin", role: "ADMINISTRATOR", siteIds: [] },
+  user: { id: "u1", companyId: "c1", name: "Test Admin", login: "test-admin", role: "ADMINISTRATOR", siteIds: [],sites: [] },
 };
 
 function fill(loginName: string, password: string) {
