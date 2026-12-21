@@ -14,7 +14,7 @@ services:
     # Apply any new database migrations, give the restricted stockroom_app role its login
     # (APP_DB_PASSWORD), then start the API. The API connects as stockroom_app so row-level
     # security applies, and also serves the built web app from web/dist.
-    startCommand: npm run db:deploy -w api && npm run db:provision-app-role -w api && npm run db:bootstrap-admin -w api && npm run start -w api
+    startCommand: npm run db:deploy -w api && npm run db:provision-app-role -w api && npm run db:bootstrap-admin -w api && npm run db:setup-staging -w api && npm run start -w api
     healthCheckPath: /api/v1/health
     autoDeployTrigger: commit
     envVars:
@@ -46,6 +46,10 @@ services:
         sync: false
       - key: BOOTSTRAP_ADMIN_PASSWORD_HASH
         sync: false
+      # Gives staging the client's sites and a test login per role (setup-staging script).
+      # Never changes anything that already exists.
+      - key: SETUP_STAGING
+        value: "true"
 
   - type: keyvalue
     name: stockroom-redis

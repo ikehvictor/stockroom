@@ -72,6 +72,11 @@ every merge to `develop` deploys automatically. On each start, Render applies an
 migrations (`prisma migrate deploy`) and then starts the API. Render checks
 `/api/v1/health` and only switches to the new version when it answers OK.
 
+On start, staging also creates the client's sites (Gandhipuram, Saibaba Colony and Singanallur
+showrooms, Ukkadam and Kalapatti yards, and an in-transit site) and a test login for each role,
+named after the bootstrap Administrator's login (for example `staging-yard`). It never changes
+anything that already exists.
+
 The free plans sleep when unused, so the first request after a quiet spell can take up to a
 minute. Database and Redis addresses are filled in by Render; nothing secret is committed.
 
