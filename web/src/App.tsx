@@ -13,6 +13,9 @@ import { ItemsPage } from "./pages/ItemsPage";
 import { LoginPage } from "./pages/LoginPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
 import { OverviewPage } from "./pages/OverviewPage";
+import { ReservationsPage } from "./pages/ReservationsPage";
+import { TransfersPage } from "./pages/TransfersPage";
+import { CountsPage } from "./pages/CountsPage";
 
 function AdminOnly({ children }: { children: ReactNode }) {
   const { session } = useSession();
@@ -38,6 +41,9 @@ function SignedInApp() {
         <Routes>
           <Route path="/" element={<OverviewPage />} />
           <Route path="/items" element={<ItemsPage />} />
+          <Route path="/reservations" element={<ReservationsPage />} />
+          <Route path="/transfers" element={<TransfersPage />} />
+          <Route path="/counts" element={<CountsPage />} />
           <Route
             path="/import"
             element={

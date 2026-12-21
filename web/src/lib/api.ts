@@ -26,22 +26,40 @@ export class ApiError extends Error {
   }
 }
 
+
+
 async function readError(res: Response): Promise<ApiError> {
   let code = "http_error";
   let message = `Request failed with HTTP ${res.status}`;
   let requestId = res.headers.get("X-Request-Id") ?? undefined;
   let details: unknown;
+
   try {
-    const body = (await res.json()) as { error?: string; message?: string; requestId?: string; details?: unknown };
-    if (body.error) code = body.error;
+    const body = (await res.json()) as {
+      error?: string | { code?: string; message?: string };
+      message?: string;
+      requestId?: string;
+      details?: unknown;
+    };
+
+    if (typeof body.error === "string") {
+      code = body.error;
+    } else if (body.error && typeof body.error === "object") {
+      code = body.error.code ?? code;
+      message = body.error.message ?? message;
+    }
+
     if (body.message) message = body.message;
     if (body.requestId) requestId = body.requestId;
     details = body.details;
   } catch {
-    // Not JSON (for example a proxy error page); keep the generic message.
+    // Keep the generic message for non-JSON responses.
   }
+
   return new ApiError(res.status, code, message, requestId, details);
 }
+
+
 
 interface RequestOptions {
   method?: string;
@@ -123,11 +141,19 @@ export interface SessionUser {
   login: string;
   role: UserRole;
   siteIds: string[];
+  sites: SessionSite[];
 }
 
 export interface Session {
   token: string;
   user: SessionUser;
+}
+export interface SessionSite {
+  id: string;
+  code: string;
+  name: string;
+  kind: "YARD" | "SHOWROOM" | "TRANSIT";
+  hasWeighbridge: boolean;
 }
 
 export async function login(loginName: string, password: string, signal?: AbortSignal): Promise<Session> {
@@ -149,6 +175,8 @@ export interface ItemSummary {
   brand: string;
   sizeGrade: string | null;
   baseUnit: string;
+  lengthMm: number | null;
+  tracksPieces: boolean;
   active: boolean;
 }
 
@@ -163,6 +191,8 @@ export interface ItemQuery {
   search?: string;
   categoryId?: string;
   brandId?: string;
+  /** Only these items (at most 100). */
+  ids?: string[];
   limit?: number;
   offset?: number;
 }
@@ -172,12 +202,39 @@ export async function fetchItems(token: string, query: ItemQuery = {}, signal?: 
   if (query.search) params.set("search", query.search);
   if (query.categoryId) params.set("categoryId", query.categoryId);
   if (query.brandId) params.set("brandId", query.brandId);
+  if (query.ids?.length) params.set("ids", query.ids.join(","));
   if (query.limit !== undefined) params.set("limit", String(query.limit));
   if (query.offset !== undefined) params.set("offset", String(query.offset));
   const qs = params.toString();
   return getJson<ItemPage>(`/api/v1/items${qs ? `?${qs}` : ""}`, token, signal);
 }
+/** Every active site of the signed-in user's company. */
+export async function fetchSites(token: string, signal?: AbortSignal): Promise<SessionSite[]> {
+  const result = await getJson<{ sites: SessionSite[] }>("/api/v1/sites", token, signal);
+  return result.sites;
+}
 
+export interface StockLocation {
+  id: string;
+  code: string;
+  siteId: string;
+}
+
+export async function fetchLocations(
+  token: string,
+  siteId: string,
+  signal?: AbortSignal,
+): Promise<StockLocation[]> {
+  const params = new URLSearchParams({ siteId });
+
+  const result = await getJson<{ locations: StockLocation[] }>(
+    `/api/v1/locations?${params.toString()}`,
+    token,
+    signal,
+  );
+
+  return result.locations;
+}
 export interface NamedCount {
   id: string;
   name: string;
@@ -245,4 +302,487 @@ export async function fetchReport(token: string, reportPath: string, signal?: Ab
   if (!/^\/api\/v1\/imports\/item-file\/[a-f0-9]{64}\/report$/.test(reportPath)) throw new Error("Not a report address");
   const res = await send(reportPath, { token, signal, timeoutMs: 60_000 });
   return res.blob();
+}
+
+
+export interface ReservationLine {
+  id: number;
+  itemId: string;
+  fromLocationId: string;
+  grade: StockGrade;
+  lengthMm: number;
+  qty: string | number;
+  reservedQty: string | number;
+  pieces: number | null;
+}
+
+export interface Reservation {
+  id: number;
+  projectId: string;
+  fromSiteId: string;
+  status: string;
+  reservationExpiresAt: string | null;
+  active: boolean;
+  /** When the reservation was made (reservations are stored with the transfers). */
+  dispatchedAt: string;
+  reservedBy: string | null;
+  releasedBy: string | null;
+  releasedAt: string | null;
+  lines: ReservationLine[];
+}
+
+export interface CreateReservationInput {
+  projectId: string;
+  fromSiteId: string;
+  lines: Array<{
+    itemId: string;
+    fromLocationId: string;
+    lengthMm?: number | null;
+    qty: number;
+    pieces?: number | null;
+  }>;
+}
+
+export type ReservationState = "active" | "expired" | "all";
+
+export async function fetchReservations(
+  token: string,
+  state: ReservationState = "active",
+  signal?: AbortSignal,
+): Promise<Reservation[]> {
+  const params = new URLSearchParams({ state });
+
+  return getJson<Reservation[]>(
+    `/api/v1/reservations?${params.toString()}`,
+    token,
+    signal,
+  );
+}
+
+export async function fetchReservation(
+  token: string,
+  id: number,
+  signal?: AbortSignal,
+): Promise<Reservation> {
+  return getJson<Reservation>(
+    `/api/v1/reservations/${id}`,
+    token,
+    signal,
+  );
+}
+
+export async function createReservation(
+  token: string,
+  input: CreateReservationInput,
+): Promise<Reservation> {
+  const res = await send("/api/v1/reservations", {
+    method: "POST",
+    token,
+    contentType: "application/json",
+    body: JSON.stringify(input),
+  });
+
+  return (await res.json()) as Reservation;
+}
+
+export async function releaseReservation(
+  token: string,
+  id: number,
+): Promise<Reservation> {
+  const res = await send(`/api/v1/reservations/${id}/release`, {
+    method: "POST",
+    token,
+    contentType: "application/json",
+    body: JSON.stringify({}),
+  });
+
+  return (await res.json()) as Reservation;
+}
+
+export type TransferStatus = "IN_TRANSIT" | "SHORT_OPEN" | "CLOSED";
+
+export type StockGrade = "GOOD" | "SECONDS" | "SCRAP";
+
+export interface TransferLine {
+  id: number;
+  itemId: string;
+  fromLocationId: string | null;
+  grade: StockGrade;
+  lengthMm: number | null;
+  qty: string | number;
+  pieces: number | null;
+  receivedQty: string | number | null;
+  receivedPieces: number | null;
+  shortfallQty: string | number | null;
+  shortReason: string | null;
+  reservedQty: string | number | null;
+  reservationLineId: number | null;
+  inTransitQty: string | number;
+  inTransitPieces: number | null;
+}
+
+export interface Transfer {
+  id: number;
+  number: string;
+  fromSiteId: string;
+  toSiteId: string | null;
+  transitLocationId: string | null;
+  truckNo: string | null;
+  driver: string | null;
+  loadedBy: string | null;
+  slipNo: string | null;
+  status: TransferStatus;
+  weightOutKg: string | number | null;
+  weightInKg: string | number | null;
+  supervisorNote: string | null;
+  dispatchedAt: string;
+  projectId: string | null;
+  reservationExpiresAt: string | null;
+  lines: TransferLine[];
+}
+
+export interface DispatchTransferInput {
+  fromSiteId: string;
+  toSiteId: string;
+  truckNo: string;
+  driver: string;
+  slipNo?: string;
+  weightOutKg?: number;
+  /** Set when the load is taken from a reservation; every line then names its reservation line. */
+  reservationId?: number;
+  lines: Array<{
+    itemId: string;
+    unit: string;
+    qty: number;
+    pieces?: number;
+    grade?: StockGrade;
+    lengthMm?: number;
+    locationId?: string;
+    reservationLineId?: number;
+  }>;
+}
+
+export interface ReceiveTransferInput {
+  weightInKg?: number;
+  lines: Array<{
+    lineId: number;
+    receivedQty: number;
+    receivedPieces?: number;
+    locationId?: string;
+    reasonCode?: string;
+    note?: string;
+  }>;
+}
+
+export interface CloseTransferInput {
+  reasonCode?: string;
+  note?: string;
+}
+
+export interface TransferQuery {
+  status?: TransferStatus;
+  siteId?: string;
+  limit?: number;
+}
+
+export async function fetchTransfers(
+  token: string,
+  query: TransferQuery = {},
+  signal?: AbortSignal,
+): Promise<Transfer[]> {
+  const params = new URLSearchParams();
+
+  if (query.status) params.set("status", query.status);
+  if (query.siteId) params.set("siteId", query.siteId);
+  if (query.limit !== undefined) params.set("limit", String(query.limit));
+
+  const qs = params.toString();
+
+  return getJson<Transfer[]>(
+    `/api/v1/transfers${qs ? `?${qs}` : ""}`,
+    token,
+    signal,
+  );
+}
+
+export async function fetchTransfer(
+  token: string,
+  id: number,
+  signal?: AbortSignal,
+): Promise<Transfer> {
+  return getJson<Transfer>(
+    `/api/v1/transfers/${id}`,
+    token,
+    signal,
+  );
+}
+
+export async function fetchInTransitTransfers(
+  token: string,
+  signal?: AbortSignal,
+): Promise<Transfer[]> {
+  return getJson<Transfer[]>(
+    "/api/v1/transfers/in-transit",
+    token,
+    signal,
+  );
+}
+
+export async function fetchOpenShortfalls(
+  token: string,
+  signal?: AbortSignal,
+): Promise<Transfer[]> {
+  return getJson<Transfer[]>(
+    "/api/v1/transfers/shortfalls",
+    token,
+    signal,
+  );
+}
+
+export async function dispatchTransfer(
+  token: string,
+  input: DispatchTransferInput,
+): Promise<Transfer> {
+  const res = await send("/api/v1/transfers", {
+    method: "POST",
+    token,
+    contentType: "application/json",
+    body: JSON.stringify(input),
+  });
+
+  return (await res.json()) as Transfer;
+}
+
+export async function receiveTransfer(
+  token: string,
+  id: number,
+  input: ReceiveTransferInput,
+): Promise<Transfer> {
+  const res = await send(`/api/v1/transfers/${id}/receive`, {
+    method: "POST",
+    token,
+    contentType: "application/json",
+    body: JSON.stringify(input),
+  });
+
+  return (await res.json()) as Transfer;
+}
+
+export async function closeTransfer(
+  token: string,
+  id: number,
+  input: CloseTransferInput,
+): Promise<Transfer> {
+  const res = await send(`/api/v1/transfers/${id}/close`, {
+    method: "POST",
+    token,
+    contentType: "application/json",
+    body: JSON.stringify(input),
+  });
+
+  return (await res.json()) as Transfer;
+}
+export type CountScope = "LOCATION" | "CATEGORY";
+
+export type CountStatus =
+  | "OPEN"
+  | "SUBMITTED"
+  | "APPROVED"
+  | "REJECTED"
+  | "POSTED";
+
+export interface CountSummary {
+  id: string;
+  siteId: string;
+  scope: CountScope;
+  locationId: string | null;
+  categoryId: string | null;
+  status: CountStatus;
+  countedBy: string;
+  approvedBy: string | null;
+  rejectedBy: string | null;
+  rejectionReason: string | null;
+  createdAt: string;
+  submittedAt: string | null;
+  approvedAt: string | null;
+  rejectedAt: string | null;
+  postedAt: string | null;
+}
+
+export interface CountLine {
+  id: string;
+  countId: string;
+  itemId: string;
+  locationId: string;
+  grade: StockGrade;
+  lengthMm: number | null;
+  countedQty: string | number;
+  countedPieces: number | null;
+  countedAt: string;
+}
+
+export interface CountLineInput {
+  itemId: string;
+  locationId: string;
+  grade?: StockGrade;
+  lengthMm?: number;
+  countedQty: number;
+  countedPieces?: number;
+}
+
+export interface CreateCountInput {
+  siteId: string;
+  scope: CountScope;
+  locationId?: string;
+  categoryId?: string;
+}
+
+export interface CounterCountDetail {
+  view: "counter";
+  count: CountSummary;
+  lines: CountLine[];
+}
+
+export interface CountReviewLine extends CountLine {
+  expectedQty: string | number;
+  expectedPieces: number | null;
+  varianceQty: string | number;
+  variancePieces: number | null;
+}
+
+export interface ReviewCountDetail {
+  view: "review";
+  count: CountSummary;
+  lines: CountReviewLine[];
+  totals: {
+    lines: number;
+    linesWithVariance: number;
+  };
+}
+
+export type CountDetail = CounterCountDetail | ReviewCountDetail;
+export async function fetchCounts(
+  token: string,
+  signal?: AbortSignal,
+): Promise<CountSummary[]> {
+  const result = await getJson<{ counts: CountSummary[] }>(
+    "/api/v1/counts",
+    token,
+    signal,
+  );
+
+  return result.counts;
+}
+
+export async function fetchCount(
+  token: string,
+  countId: string,
+  signal?: AbortSignal,
+): Promise<CountDetail> {
+  return getJson<CountDetail>(
+    `/api/v1/counts/${encodeURIComponent(countId)}`,
+    token,
+    signal,
+  );
+}
+
+export async function createCount(
+  token: string,
+  input: CreateCountInput,
+): Promise<CountSummary> {
+  const res = await send("/api/v1/counts", {
+    method: "POST",
+    token,
+    contentType: "application/json",
+    body: JSON.stringify(input),
+  });
+
+  return (await res.json()) as CountSummary;
+}
+
+export async function addCountLines(
+  token: string,
+  countId: string,
+  lines: CountLineInput[],
+): Promise<{ lines: CountLine[] }> {
+  const res = await send(
+    `/api/v1/counts/${encodeURIComponent(countId)}/lines`,
+    {
+      method: "POST",
+      token,
+      contentType: "application/json",
+      body: JSON.stringify({ lines }),
+    },
+  );
+
+  return (await res.json()) as { lines: CountLine[] };
+}
+
+export async function submitCount(
+  token: string,
+  countId: string,
+): Promise<CountSummary> {
+  const res = await send(
+    `/api/v1/counts/${encodeURIComponent(countId)}/submit`,
+    {
+      method: "POST",
+      token,
+      contentType: "application/json",
+      body: JSON.stringify({}),
+    },
+  );
+
+  return (await res.json()) as CountSummary;
+}
+
+export async function approveCount(
+  token: string,
+  countId: string,
+): Promise<CountSummary> {
+  const res = await send(
+    `/api/v1/counts/${encodeURIComponent(countId)}/approve`,
+    {
+      method: "POST",
+      token,
+      contentType: "application/json",
+      body: JSON.stringify({}),
+    },
+  );
+
+  return (await res.json()) as CountSummary;
+}
+
+export async function rejectCount(
+  token: string,
+  countId: string,
+  reason: string,
+): Promise<CountSummary> {
+  const res = await send(
+    `/api/v1/counts/${encodeURIComponent(countId)}/reject`,
+    {
+      method: "POST",
+      token,
+      contentType: "application/json",
+      body: JSON.stringify({ reason }),
+    },
+  );
+
+  return (await res.json()) as CountSummary;
+}
+
+export async function postCount(
+  token: string,
+  countId: string,
+): Promise<CountSummary> {
+  const res = await send(
+    `/api/v1/counts/${encodeURIComponent(countId)}/post`,
+    {
+      method: "POST",
+      token,
+      contentType: "application/json",
+      body: JSON.stringify({}),
+    },
+  );
+
+  return (await res.json()) as CountSummary;
 }

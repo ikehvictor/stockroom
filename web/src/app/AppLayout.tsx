@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { NavLink, useLocation } from "react-router-dom";
-import { CloseIcon, ItemsIcon, MenuIcon, OverviewIcon, SignOutIcon, UploadIcon } from "../components/icons";
+import { CloseIcon, ItemsIcon, MenuIcon, OverviewIcon, SignOutIcon, UploadIcon, LayersIcon } from "../components/icons";
 import { Wordmark } from "../components/Logo";
+import type { UserRole } from "../lib/api";
 import { ROLE_LABELS } from "../lib/roles";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { OfflineBanner } from "./OfflineBanner";
@@ -13,7 +14,11 @@ interface NavEntry {
   icon: ReactNode;
   end?: boolean;
   adminOnly?: boolean;
+  /** Only these roles see the entry; the API enforces the same rules. */
+  roles?: UserRole[];
 }
+
+const STOCK_MOVERS: UserRole[] = ["ADMINISTRATOR", "YARD_SUPERVISOR", "SHOWROOM_MANAGER"];
 
 const NAV: Array<{ heading: string; entries: NavEntry[] }> = [
   {
@@ -21,6 +26,14 @@ const NAV: Array<{ heading: string; entries: NavEntry[] }> = [
     entries: [
       { to: "/", label: "Overview", icon: <OverviewIcon />, end: true },
       { to: "/items", label: "Items", icon: <ItemsIcon /> },
+      { to: "/reservations", label: "Reservations", icon: <LayersIcon />, roles: STOCK_MOVERS },
+      { to: "/transfers", label: "Transfers", icon: <LayersIcon />, roles: STOCK_MOVERS },
+      {
+        to: "/counts",
+        label: "Stock counts",
+        icon: <LayersIcon />,
+        roles: ["ADMINISTRATOR", "YARD_SUPERVISOR", "SHOWROOM_MANAGER", "SHOWROOM_STAFF"],
+      },
     ],
   },
   {
@@ -121,7 +134,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
     return () => query.removeEventListener("change", onChange);
   }, [drawerOpen]);
 
-  const sections = NAV.map((s) => ({ ...s, entries: s.entries.filter((e) => !e.adminOnly || isAdmin) })).filter(
+  const sections = NAV.map((s) => ({ ...s, entries: s.entries.filter((e) => (!e.adminOnly || isAdmin) && (!e.roles || e.roles.includes(session.user.role))) })).filter(
     (s) => s.entries.length > 0,
   );
 

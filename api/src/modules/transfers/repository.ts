@@ -1,3 +1,4 @@
+import { bucketKey } from "../ledger/service.js";
 import { Prisma, SiteKind, TransferStatus, type StockGrade } from "../../generated/prisma/client.js";
 
 /**
@@ -92,6 +93,9 @@ export interface CreateTransferLineData {
   lengthMm?: number;
   qty: DecimalInput; // base unit, already converted by the service
   pieces?: number;
+  reservationLineId?: number | null;
+  /** Where the stock left from in the source site. */
+  fromLocationId?: string;
 }
 
 export interface CreateTransferData {
@@ -135,6 +139,8 @@ export function createTransfer(db: Db, data: CreateTransferData): Promise<Transf
           lengthMm: line.lengthMm,
           qty: line.qty,
           pieces: line.pieces,
+          fromLocationId: line.fromLocationId,
+          reservationLineId: line.reservationLineId,
         })),
       },
     },
@@ -190,7 +196,8 @@ export function listTransfers(db: Db, companyId: string, filter: ListTransfersFi
   return db.transfer.findMany({
     where: {
       companyId,
-      ...(filter.status ? { status: filter.status } : {}),
+      // Reservations live in the same table but are listed under /reservations.
+      status: filter.status ?? { not: TransferStatus.RESERVED },
       ...(filter.siteId
         ? { OR: [{ fromSiteId: filter.siteId }, { toSiteId: filter.siteId }] }
         : {}),
@@ -385,4 +392,476 @@ export async function updateStockRequestStatus(
     data: { status: args.to },
   });
   return count === 1;
+}
+/*           Reservation     -module--  Diya                       */
+
+/* -------------------------------------------------------------------------- */
+/* Reservations                                                               */
+/* -------------------------------------------------------------------------- */
+
+
+/* -------------------------------------------------------------------------- */
+/* Reservations                                                               */
+/* -------------------------------------------------------------------------- */
+
+type Tx = Prisma.TransactionClient;
+type Dec = Prisma.Decimal;
+
+const ZERO = () => new Prisma.Decimal(0);
+
+/* -------------------------------------------------------------------------- */
+/* Errors                                                                     */
+/* -------------------------------------------------------------------------- */
+
+export class StockError extends Error {
+  constructor(
+    public code: string,
+    public status: number,
+    message: string,
+    public details?: unknown,
+  ) {
+    super(message);
+    this.name = "StockError";
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Stock bucket = one item variant at one site and location                   */
+/* -------------------------------------------------------------------------- */
+
+export interface BucketKey {
+  companyId: string;
+  itemId: string;
+  grade: StockGrade;
+  lengthMm: number;
+  siteId: string;
+  locationId: string;
+}
+
+export interface BucketRequest {
+  key: BucketKey;
+  qty: Dec;
+}
+
+export interface Availability {
+  physical: Dec;
+  reserved: Dec;
+  available: Dec;
+}
+
+const bucketId = (k: BucketKey) =>
+  [
+    k.companyId,
+    k.itemId,
+    k.grade,
+    k.lengthMm,
+    k.siteId,
+    k.locationId,
+  ].join(":");
+
+/**
+ * Serialises availability checks for the same stock bucket
+ * during the current transaction.
+ */
+export async function lockBuckets(
+  tx: Tx,
+  keys: BucketKey[],
+): Promise<void> {
+  const ids = [...new Set(keys.map(bucketId))].sort();
+
+  for (const id of ids) {
+    await tx.$executeRaw`
+      SELECT pg_advisory_xact_lock(hashtextextended(${id}, 0))
+    `;
+  }
+  // Also take the row lock the ledger takes before it moves stock, so a sale or dispatch
+  // at the same moment waits for this reservation (and the reverse).
+  const ledgerOrder = (k: BucketKey) => bucketKey(k.itemId, k.siteId, k.locationId, k.grade, k.lengthMm);
+  for (const k of [...new Map(keys.map((key) => [bucketId(key), key])).values()].sort((a, b) =>
+    ledgerOrder(a).localeCompare(ledgerOrder(b)),
+  )) {
+    await tx.$queryRaw`
+      SELECT 1 FROM "stock_balance"
+      WHERE "company_id" = ${k.companyId} AND "item_id" = ${k.itemId} AND "site_id" = ${k.siteId}
+        AND "location_id" = ${k.locationId} AND "grade" = ${k.grade}::"StockGrade" AND "length_mm" = ${k.lengthMm}
+      FOR UPDATE
+    `;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Availability = physical stock - active reservations                        */
+/* -------------------------------------------------------------------------- */
+
+export async function getPhysicalQty(
+  tx: Tx,
+  k: BucketKey,
+): Promise<Dec> {
+  const agg = await tx.stockBalance.aggregate({
+    _sum: {
+      qty: true,
+    },
+    where: {
+      companyId: k.companyId,
+      itemId: k.itemId,
+      grade: k.grade,
+      lengthMm: k.lengthMm,
+      siteId: k.siteId,
+      locationId: k.locationId,
+    },
+  });
+
+  return agg._sum.qty ?? ZERO();
+}
+
+export interface AvailabilityOpts {
+  excludeTransferId?: number;
+  now?: Date;
+}
+
+export async function getActiveReservedQty(
+  tx: Tx,
+  k: BucketKey,
+  opts: AvailabilityOpts = {},
+): Promise<Dec> {
+  const now = opts.now ?? new Date();
+
+  const agg = await tx.transferLine.aggregate({
+    _sum: {
+      reservedQty: true,
+    },
+    where: {
+      companyId: k.companyId,
+      itemId: k.itemId,
+      fromLocationId: k.locationId,
+      grade: k.grade,
+      lengthMm: k.lengthMm,
+      reservedQty: { gt: ZERO() },
+      transfer: {
+        companyId: k.companyId,
+        fromSiteId: k.siteId,
+        status: TransferStatus.RESERVED,
+        reservationExpiresAt: { gt: now },
+        ...(opts.excludeTransferId !== undefined
+          ? { id: { not: opts.excludeTransferId } }
+          : {}),
+      },
+    },
+  });
+
+  return agg._sum.reservedQty ?? ZERO();
+}
+
+export async function getAvailability(
+  tx: Tx,
+  k: BucketKey,
+  opts: AvailabilityOpts = {},
+): Promise<Availability> {
+  const [physical, reserved] = await Promise.all([
+    getPhysicalQty(tx, k),
+    getActiveReservedQty(tx, k, opts),
+  ]);
+
+  return {
+    physical,
+    reserved,
+    available: physical.minus(reserved),
+  };
+}
+
+/**
+ * Call inside the same transaction as the operation that takes stock.
+ */
+export async function assertAvailable(
+  tx: Tx,
+  requests: BucketRequest[],
+  opts: AvailabilityOpts = {},
+): Promise<void> {
+  const now = opts.now ?? new Date();
+
+  const merged = new Map<string, BucketRequest>();
+
+  for (const r of requests) {
+    const id = bucketId(r.key);
+    const previous = merged.get(id);
+
+    merged.set(
+      id,
+      previous
+        ? { key: r.key, qty: previous.qty.plus(r.qty) }
+        : r,
+    );
+  }
+
+  await lockBuckets(
+    tx,
+    [...merged.values()].map((r) => r.key),
+  );
+
+  for (const { key, qty } of merged.values()) {
+    const availability = await getAvailability(tx, key, {
+      ...opts,
+      now,
+    });
+
+    if (qty.gt(availability.available)) {
+      throw new StockError(
+        "INSUFFICIENT_AVAILABLE_STOCK",
+        409,
+        "Not enough unreserved stock at this location.",
+        {
+          itemId: key.itemId,
+          grade: key.grade,
+          lengthMm: key.lengthMm,
+          siteId: key.siteId,
+          locationId: key.locationId,
+          requested: qty.toString(),
+          physical: availability.physical.toString(),
+          reserved: availability.reserved.toString(),
+          available: availability.available.toString(),
+        },
+      );
+    }
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Reservation records                                                        */
+/* -------------------------------------------------------------------------- */
+
+/** Find locations and their owning sites within this company. */
+export function findLocations(
+  tx: Tx,
+  companyId: string,
+  ids: string[],
+) {
+  return tx.location.findMany({
+    where: {
+      companyId,
+      id: { in: ids },
+    },
+    include: {
+      site: {
+        select: {
+          id: true,
+          kind: true,
+          active: true,
+        },
+      },
+    },
+  });
+}
+
+/** Find one reservation belonging to this company. */
+
+export function findReservation(
+  tx: Tx,
+  companyId: string,
+  id: number,
+) {
+  return tx.transfer.findFirst({
+    where: {
+      id,
+      companyId,
+      status: TransferStatus.RESERVED,
+      reservationExpiresAt: {
+        gt: new Date(),
+      },
+    },
+    include: {
+      lines: orderLinesById,
+    },
+  });
+}
+
+export function findReservationById(
+  tx: Tx,
+  companyId: string,
+  id: number,
+) {
+  return tx.transfer.findFirst({
+    where: {
+      id,
+      companyId,
+      status: TransferStatus.RESERVED,
+    },
+    include: {
+      lines: orderLinesById,
+    },
+  });
+}
+
+
+export function findReservationLine(
+  tx: Tx,
+  companyId: string,
+  reservationId: number,
+  reservationLineId: number,
+) {
+  return tx.transferLine.findFirst({
+    where: {
+      id: reservationLineId,
+      companyId,
+      transferId: reservationId,
+    },
+  });
+}
+
+export async function consumeReservedQty(
+  tx: Tx,
+  companyId: string,
+  reservationLineId: number,
+  qty: Dec,
+): Promise<void> {
+  const result = await tx.transferLine.updateMany({
+    where: {
+      id: reservationLineId,
+      companyId,
+      reservedQty: {
+        gte: qty,
+      },
+      transfer: {
+        companyId,
+        status: TransferStatus.RESERVED,
+        reservationExpiresAt: {
+          gt: new Date(),
+        },
+      },
+    },
+    data: {
+      reservedQty: {
+        decrement: qty,
+      },
+    },
+  });
+
+  if (result.count !== 1) {
+    throw new StockError(
+      "reservation_insufficient",
+      409,
+      "Reservation is expired, unavailable, or has insufficient remaining quantity",
+    );
+  }
+}
+
+export interface NewReservation {
+  companyId: string;
+  fromSiteId: string;
+  projectId: string;
+  expiresAt: Date;
+  reservedBy: string;
+  lines: Array<{
+    itemId: string;
+    fromLocationId: string;
+    grade: StockGrade;
+    lengthMm: number;
+    qty: Dec;
+    pieces: number | null;
+  }>;
+}
+
+
+/**
+ * Creates a reservation using Transfer and TransferLine.
+ * A reservation has no destination site or transit location.
+ * Stock remains at the source location.
+ */
+export async function insertReservation(
+  tx: Tx,
+  a: NewReservation,
+): Promise<TransferWithLines> {
+  const { id, number } = await reserveTransferNumber(tx);
+
+  return tx.transfer.create({
+    data: {
+      id,
+      number,
+      companyId: a.companyId,
+      fromSiteId: a.fromSiteId,
+      toSiteId: null,
+      transitLocationId: null,
+      status: TransferStatus.RESERVED,
+      projectId: a.projectId,
+      reservationExpiresAt: a.expiresAt,
+      reservedBy: a.reservedBy,
+      lines: {
+        create: a.lines.map((line) => ({
+          itemId: line.itemId,
+          fromLocationId: line.fromLocationId,
+          grade: line.grade,
+          lengthMm: line.lengthMm,
+          qty: line.qty,
+          pieces: line.pieces,
+          reservedQty: line.qty,
+        })),
+      },
+    },
+    include: {
+      lines: orderLinesById,
+    },
+  });
+}
+
+/**
+ * Releases a reservation by expiring it immediately.
+ * Does not change physical stock or create ledger movements.
+ */
+export async function expireReservationNow(
+  tx: Tx,
+  companyId: string,
+  id: number,
+  now: Date,
+  releasedBy: string,
+): Promise<boolean> {
+  const result = await tx.transfer.updateMany({
+    where: {
+      id,
+      companyId,
+      status: TransferStatus.RESERVED,
+      reservationExpiresAt: { gt: now },
+    },
+    data: {
+      reservationExpiresAt: now,
+      releasedBy,
+      releasedAt: now,
+    },
+  });
+
+  return result.count === 1;
+}
+
+/** List active, expired or all reservations. */
+export function listReservations(
+  tx: Tx,
+  companyId: string,
+  f: {
+    state: "active" | "expired" | "all";
+    projectId?: string;
+    siteIds?: string[];
+    now: Date;
+  },
+) {
+  return tx.transfer.findMany({
+    where: {
+      companyId,
+      status: TransferStatus.RESERVED,
+      ...(f.siteIds !== undefined
+        ? { fromSiteId: { in: f.siteIds } }
+        : {}),
+      ...(f.projectId ? { projectId: f.projectId } : {}),
+      ...(f.state === "active"
+        ? { reservationExpiresAt: { gt: f.now } }
+        : {}),
+      ...(f.state === "expired"
+        ? { reservationExpiresAt: { lte: f.now } }
+        : {}),
+    },
+    include: {
+      lines: orderLinesById,
+    },
+    orderBy: {
+      id: "desc",
+    },
+    take: 200,
+  });
 }

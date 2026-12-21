@@ -9,7 +9,7 @@ function token(expSecondsFromNow: number): string {
 
 const session = (t: string): Session => ({
   token: t,
-  user: { id: "u", companyId: "c", name: "N", login: "l", role: "VIEWER", siteIds: [] },
+  user: { id: "u", companyId: "c", name: "N", login: "l", role: "VIEWER", siteIds: [],sites: [] },
 });
 
 describe("session storage", () => {
