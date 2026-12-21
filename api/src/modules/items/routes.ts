@@ -207,6 +207,19 @@ export function createItemsRouter(deps: ItemsRouterDeps): Router {
     }
   });
 
+  // The company's suppliers, for raising a purchase order (the item file creates them by name).
+  router.get("/suppliers", signedIn, async (_req: Request, res: Response, next: NextFunction) => {
+    const companyId = companyOf(res) as string;
+    try {
+      const suppliers = await withCompany(deps.prisma as PrismaClient, companyId, (tx) =>
+        tx.supplier.findMany({ where: { companyId }, select: { id: true, name: true }, orderBy: { name: "asc" } }),
+      ).catch(rethrow);
+      res.json({ suppliers });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.get("/items", signedIn, listItems);
   router.get("/products", signedIn, listItems);
 
