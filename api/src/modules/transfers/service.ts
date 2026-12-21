@@ -11,7 +11,7 @@ import {
 } from "../../generated/prisma/client.js";
 import { withCompany } from "../../lib/with-company.js";
 import { postMovement } from "../ledger/service.js";
-import { loadBlindScopes } from "../ledger/count-scope.js";
+import { isBucketBlinded, loadBlindScopes } from "../ledger/count-scope.js";
 import {
   InsufficientStockError,
   REASON_CODES,
@@ -708,6 +708,7 @@ if (reservation) {
         lengthMm: p.lengthMm,
         qty: p.qty,
         pieces: p.pieces,
+        fromLocationId: p.fromLocationId,
         reservationLineId: p.reservationLineId,
       })),
     });
@@ -1352,21 +1353,14 @@ export async function fulfilStockRequest(db: PrismaClient, actor: Actor, request
 export const RESERVATION_DAYS = 15;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/** ASSUMPTION: confirm permitted reservation roles against the BRD. */
-//const RESERVE_ROLES: readonly UserRole[] = [
- // UserRole.ADMINISTRATOR,
- // UserRole.YARD_SUPERVISOR,
-//];
+/** Who may reserve or release yard stock for a project (the yard and administrators). */
+const RESERVE_ROLES: readonly UserRole[] = [UserRole.ADMINISTRATOR, UserRole.YARD_SUPERVISOR];
 
-//function assertCanReserve(actor: Actor) {
- // if (!RESERVE_ROLES.includes(actor.role)) {
- //   throw new repo.StockError(
-   //   "FORBIDDEN",
-   //   403,
-   //   "Your role cannot create or release reservations.",
-   // );
- // }
-//}
+function assertCanReserve(actor: Actor) {
+  if (!RESERVE_ROLES.includes(actor.role)) {
+    throw new TransferError(403, "forbidden_role", "Your role cannot create or release reservations");
+  }
+}
 
 /** Adds a derived active flag. Expiry is represented by a timestamp. */
 function toView<T extends { status: string; reservationExpiresAt: Date | null }>(
@@ -1391,7 +1385,7 @@ export async function createReservation(
   actor: Actor,
   input: CreateReservationInput,
 ) {
-  //assertCanReserve(actor);
+  assertCanReserve(actor);
 
   const now = new Date();
   const expiresAt = new Date(now.getTime() + RESERVATION_DAYS * DAY_MS);
@@ -1457,6 +1451,7 @@ export async function createReservation(
       fromSiteId: yard.id,
       projectId: input.projectId,
       expiresAt,
+      reservedBy: actor.id,
       lines,
     });
 
@@ -1473,12 +1468,12 @@ export async function releaseReservation(
   actor: Actor,
   id: number,
 ) {
-  //assertCanReserve(actor);
+  assertCanReserve(actor);
 
   const now = new Date();
 
   return withCompany(prisma, actor.companyId, async (tx) => {
-    const existing = await repo.findReservation(tx, actor.companyId, id);
+    const existing = await repo.findReservationById(tx, actor.companyId, id);
 
     if (!existing) {
       throw new repo.StockError(
@@ -1494,6 +1489,7 @@ export async function releaseReservation(
       actor.companyId,
       id,
       now,
+      actor.id,
     );
 
     if (!released) {
@@ -1574,7 +1570,8 @@ export async function getReservation(
   const now = new Date();
 
   return withCompany(prisma, actor.companyId, async (tx) => {
-    const r = await repo.findReservation(tx, actor.companyId, id);
+    // Expired and released reservations stay readable, so their history can be checked.
+    const r = await repo.findReservationById(tx, actor.companyId, id);
 
     if (!r) {
       throw new repo.StockError(
@@ -1599,6 +1596,7 @@ export async function getStockAvailability(
   actor: Actor,
   q: AvailabilityQuery,
 ) {
+  assertCanReserve(actor);
   return withCompany(prisma, actor.companyId, async (tx) => {
     const yard = await loadSite(
       tx,
@@ -1629,6 +1627,17 @@ export async function getStockAvailability(
         422,
         "The selected location does not belong to this yard.",
       );
+    }
+
+    // This shows the system figure, which someone counting this stock must not see (R24).
+    const item = await tx.item.findFirst({
+      where: { id: q.itemId, companyId: actor.companyId },
+      select: { categoryId: true },
+    });
+    if (!item) throw new TransferError(404, "item_not_found", "Item not found");
+    const scopes = await loadBlindScopes(tx, { companyId: actor.companyId, userId: actor.id });
+    if (isBucketBlinded(scopes, { siteId: yard.id, locationId: location.id, categoryId: item.categoryId })) {
+      throw new TransferError(403, "own_count_in_progress", "You are counting this stock, so its figure is hidden");
     }
 
     const a = await repo.getAvailability(tx, {

@@ -15,6 +15,7 @@ import {
 } from "../../lib/with-company.js";
 import {
   InsufficientStockError,
+  LedgerError,
   LedgerBusyError,
   LedgerConflictError,
   LedgerForbiddenError,
@@ -135,6 +136,29 @@ const SPLIT_WEIGHT_AND_PIECES: ReadonlySet<MovementType> = new Set([
   MovementType.COUNT_ADJUST,
   MovementType.REVERSAL,
 ]);
+
+/** Quantity of a bucket held by reservations that have not expired or been released. */
+async function reservedQtyFor(
+  tx: Prisma.TransactionClient,
+  companyId: string,
+  b: { itemId: string; siteId: string; locationId: string; grade: StockGrade; lengthMm: number },
+): Promise<Decimal> {
+  const rows = await tx.$queryRaw<Array<{ reserved: string | null }>>`
+    SELECT COALESCE(SUM(l."reserved_qty"), 0)::text AS "reserved"
+    FROM "transfer_line" l
+    JOIN "transfer" t ON t."id" = l."transfer_id" AND t."company_id" = l."company_id"
+    WHERE l."company_id" = ${companyId}
+      AND t."status" = 'RESERVED'
+      AND t."reservation_expires_at" > now()
+      AND t."from_site_id" = ${b.siteId}
+      AND l."item_id" = ${b.itemId}
+      AND l."from_location_id" = ${b.locationId}
+      AND l."grade" = ${b.grade}::"StockGrade"
+      AND COALESCE(l."length_mm", 0) = ${b.lengthMm}
+      AND l."reserved_qty" > 0
+  `;
+  return new Decimal(rows[0]?.reserved ?? "0");
+}
 
 function isPrismaError(err: unknown, code: string): err is Prisma.PrismaClientKnownRequestError {
   return (
@@ -600,6 +624,23 @@ export async function postMovement(
         available: blind ? null : currentQty.toFixed(),
         requested: bucket.deltaQty.neg().toFixed(),
       });
+    }
+
+    // Stock reserved for a project may not leave by any other route (client change request).
+    // A count records what is physically there, so it is not held back. Dispatching against
+    // the reservation itself lowers the reserved figure first, in the same transaction.
+    if (bucket.deltaQty.isNegative() && input.type !== MovementType.COUNT_ADJUST) {
+      const reserved = await reservedQtyFor(tx, ctx.companyId, bucket);
+      if (nextQty.lt(reserved)) {
+        throw new LedgerError(409, "stock_reserved", "Part of this stock is reserved for a project", {
+          itemId: bucket.itemId,
+          siteId: bucket.siteId,
+          locationId: bucket.locationId,
+          reserved: reserved.toFixed(),
+          unreserved: Decimal.max(currentQty.minus(reserved), 0).toFixed(),
+          requested: bucket.deltaQty.neg().toFixed(),
+        });
+      }
     }
 
     if (

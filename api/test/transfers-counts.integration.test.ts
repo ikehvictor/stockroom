@@ -214,6 +214,109 @@ describe("transfers and counts on a real database", () => {
     });
   });
 
+  describe("reservations for a project (client change request)", () => {
+    const reserve = (token: string, itemId: string, qty: number) =>
+      api(token).post("/reservations", {
+        projectId: "Test project 120 flats",
+        fromSiteId: fixture.companyA.sites.yard.id,
+        lines: [{ itemId, fromLocationId: fixture.companyA.sites.yard.mainLocationId, qty }],
+      });
+    const availability = (itemId: string) => {
+      const { yard } = fixture.companyA.sites;
+      return api(tokens.yard).get(`/stock-availability?itemId=${itemId}&fromSiteId=${yard.id}&locationId=${yard.mainLocationId}`);
+    };
+    const issue = (itemId: string, qty: string) =>
+      api(tokens.yard).post("/movements", {
+        type: "ISSUE",
+        reference: "SLIP-TEST",
+        lines: [{ itemId, siteId: fixture.companyA.sites.yard.id, qty }],
+      });
+
+    it("holds stock: no sale, plain dispatch or second reservation can take it", async () => {
+      const { yard, showroom } = fixture.companyA.sites;
+      const item = await stockedItem({ siteId: yard.id, qty: "100" });
+      const made = await reserve(tokens.yard, item.id, 70);
+      expect(made.status, JSON.stringify(made.body)).toBe(201);
+      expect(made.body).toMatchObject({ status: "RESERVED", active: true, reservedBy: fixture.companyA.users.yardSupervisor.id });
+      expect((await availability(item.id)).body).toMatchObject({ physical: "100", reserved: "70", available: "30" });
+
+      const second = await reserve(tokens.yard, item.id, 31);
+      expect(second.status).toBe(409);
+      expect(second.body.error).toBe("insufficient_available_stock");
+
+      const sale = await issue(item.id, "-31");
+      expect(sale.status).toBe(409);
+      expect(sale.body).toMatchObject({ error: "stock_reserved", details: { reserved: "70", unreserved: "30" } });
+      const dispatch = await api(tokens.yard).post("/transfers", dispatchBody(item.id, yard.id, showroom.id, "31"));
+      expect(dispatch.status).toBe(409);
+      expect(dispatch.body.error).toBe("stock_reserved");
+
+      expect((await issue(item.id, "-30")).status).toBe(201);
+      expect((await api(tokens.admin).get(`/stock?productId=${item.id}`)).body.available).toBe("70");
+    });
+
+    it("lets the builder take it in several loads, then releases the rest early, with who did it", async () => {
+      const { yard, showroom } = fixture.companyA.sites;
+      const item = await stockedItem({ siteId: yard.id, qty: "100" });
+      const made = await reserve(tokens.yard, item.id, 60);
+      const line = made.body.lines[0];
+      const load = (qty: string) =>
+        api(tokens.yard).post("/transfers", {
+          ...dispatchBody(item.id, yard.id, showroom.id, qty),
+          reservationId: made.body.id,
+          lines: [{ itemId: item.id, unit: unitCode, qty, reservationLineId: line.id, locationId: yard.mainLocationId }],
+        });
+      const first = await load("25");
+      expect(first.status, JSON.stringify(first.body)).toBe(201);
+      expect(first.body.lines[0]).toMatchObject({ reservationLineId: line.id, fromLocationId: yard.mainLocationId });
+      expect((await load("25")).status).toBe(201);
+      expect((await availability(item.id)).body).toMatchObject({ physical: "50", reserved: "10", available: "40" });
+      expect((await load("11")).body.error).toBe("reservation_insufficient");
+
+      const released = await api(tokens.yard).post(`/reservations/${made.body.id}/release`);
+      expect(released.status, JSON.stringify(released.body)).toBe(200);
+      expect(released.body).toMatchObject({ active: false, releasedBy: fixture.companyA.users.yardSupervisor.id });
+      expect((await availability(item.id)).body).toMatchObject({ reserved: "0", available: "50" });
+      const after = await api(tokens.yard).get(`/reservations/${made.body.id}`);
+      expect(after.status).toBe(200);
+      expect(after.body.active).toBe(false);
+    });
+
+    it("stops holding stock by itself once 15 days have passed", async () => {
+      const { yard } = fixture.companyA.sites;
+      const item = await stockedItem({ siteId: yard.id, qty: "10" });
+      const made = await reserve(tokens.yard, item.id, 10);
+      expect(made.body.reservationExpiresAt.slice(0, 10)).toBe(
+        new Date(Date.now() + 15 * 86_400_000).toISOString().slice(0, 10),
+      );
+      expect((await issue(item.id, "-1")).status).toBe(409);
+      await adminPrisma.transfer.updateMany({
+        where: { id: made.body.id },
+        data: { reservationExpiresAt: new Date(Date.now() - 1000) },
+      });
+      expect((await issue(item.id, "-1")).status).toBe(201);
+      expect((await api(tokens.yard).get("/reservations?state=expired")).body.map((r: { id: number }) => r.id)).toContain(made.body.id);
+    });
+
+    it("is for the yard and administrators only, is hidden from a counter, and stays out of the transfers list", async () => {
+      const { yard } = fixture.companyA.sites;
+      const item = await stockedItem({ siteId: yard.id, qty: "10" });
+      for (const t of [tokens.staff, tokens.manager, tokens.purchase, tokens.viewer]) {
+        expect((await reserve(t, item.id, 1)).status).toBe(403);
+      }
+      const made = await reserve(tokens.admin, item.id, 2);
+      expect((await api(tokens.admin).get("/transfers")).body.map((t: { id: number }) => t.id)).not.toContain(made.body.id);
+      expect((await api(tokens.otherAdmin).get(`/reservations/${made.body.id}`)).status).toBe(404);
+
+      const count = await api(tokens.yard).post("/counts", { siteId: yard.id, scope: "LOCATION", locationId: yard.mainLocationId });
+      const hidden = await availability(item.id);
+      expect(hidden.status).toBe(403);
+      expect(hidden.body.error).toBe("own_count_in_progress");
+      await api(tokens.admin).post(`/counts/${count.body.id}/lines`).catch(() => undefined);
+      await adminPrisma.count.update({ where: { id_companyId: { id: count.body.id, companyId: fixture.companyA.companyId } }, data: { status: "REJECTED" } });
+    });
+  });
+
   describe("steel: weight and bars stay together (R28, acceptance 4)", () => {
     it("refuses a sale that takes every bar but leaves kilos, or takes kilos with no bars", async () => {
       const { yard } = fixture.companyA.sites;

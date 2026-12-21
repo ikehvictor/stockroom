@@ -93,6 +93,8 @@ export interface CreateTransferLineData {
   qty: DecimalInput; // base unit, already converted by the service
   pieces?: number;
   reservationLineId?: number | null;
+  /** Where the stock left from in the source site. */
+  fromLocationId?: string;
 }
 
 export interface CreateTransferData {
@@ -136,6 +138,7 @@ export function createTransfer(db: Db, data: CreateTransferData): Promise<Transf
           lengthMm: line.lengthMm,
           qty: line.qty,
           pieces: line.pieces,
+          fromLocationId: line.fromLocationId,
           reservationLineId: line.reservationLineId,
         })),
       },
@@ -192,7 +195,8 @@ export function listTransfers(db: Db, companyId: string, filter: ListTransfersFi
   return db.transfer.findMany({
     where: {
       companyId,
-      ...(filter.status ? { status: filter.status } : {}),
+      // Reservations live in the same table but are listed under /reservations.
+      status: filter.status ?? { not: TransferStatus.RESERVED },
       ...(filter.siteId
         ? { OR: [{ fromSiteId: filter.siteId }, { toSiteId: filter.siteId }] }
         : {}),
@@ -469,6 +473,18 @@ export async function lockBuckets(
       SELECT pg_advisory_xact_lock(hashtextextended(${id}, 0))
     `;
   }
+  // Also take the row lock the ledger takes before it moves stock, so a sale or dispatch
+  // at the same moment waits for this reservation (and the reverse).
+  for (const k of [...new Map(keys.map((key) => [bucketId(key), key])).values()].sort((a, b) =>
+    bucketId(a).localeCompare(bucketId(b)),
+  )) {
+    await tx.$queryRaw`
+      SELECT 1 FROM "stock_balance"
+      WHERE "company_id" = ${k.companyId} AND "item_id" = ${k.itemId} AND "site_id" = ${k.siteId}
+        AND "location_id" = ${k.locationId} AND "grade" = ${k.grade}::"StockGrade" AND "length_mm" = ${k.lengthMm}
+      FOR UPDATE
+    `;
+  }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -731,6 +747,7 @@ export interface NewReservation {
   fromSiteId: string;
   projectId: string;
   expiresAt: Date;
+  reservedBy: string;
   lines: Array<{
     itemId: string;
     fromLocationId: string;
@@ -764,9 +781,9 @@ export async function insertReservation(
       status: TransferStatus.RESERVED,
       projectId: a.projectId,
       reservationExpiresAt: a.expiresAt,
+      reservedBy: a.reservedBy,
       lines: {
         create: a.lines.map((line) => ({
-          companyId: a.companyId,
           itemId: line.itemId,
           fromLocationId: line.fromLocationId,
           grade: line.grade,
@@ -792,6 +809,7 @@ export async function expireReservationNow(
   companyId: string,
   id: number,
   now: Date,
+  releasedBy: string,
 ): Promise<boolean> {
   const result = await tx.transfer.updateMany({
     where: {
@@ -802,6 +820,8 @@ export async function expireReservationNow(
     },
     data: {
       reservationExpiresAt: now,
+      releasedBy,
+      releasedAt: now,
     },
   });
 

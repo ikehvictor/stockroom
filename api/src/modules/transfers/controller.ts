@@ -22,6 +22,7 @@ import {
   releaseReservation as releaseReservationService,
   TransferError,
 } from "./service.js";
+import { StockError } from "./repository.js";
 import {
   parseCloseBody,
   parseCreateStockRequestBody,
@@ -59,6 +60,15 @@ function getIdempotencyKey(req: Request): string | undefined {
 function handleError(error: unknown, res: Response): void {
   if (error instanceof TransferError) {
     res.status(error.status).json({ error: error.code, message: error.message });
+    return;
+  }
+  // Reservation checks (not a yard, not enough unreserved stock, expired reservation).
+  if (error instanceof StockError) {
+    res.status(error.status).json({
+      error: error.code.toLowerCase(),
+      message: error.message,
+      ...(error.details ? { details: error.details } : {}),
+    });
     return;
   }
   // The ledger refused a line, e.g. all the bars but not all the weight (R28).

@@ -161,6 +161,8 @@ model AppUser {
   countsCounted     Count[]         @relation("CountCounter")
   countsApproved    Count[]         @relation("CountApprover")
   loadedTransfers   Transfer[]
+  reservations      Transfer[]      @relation("TransferReserver")
+  releases          Transfer[]      @relation("TransferReleaser")
   movements         Movement[]      @relation("MovementActor")
   approvedMovements Movement[]      @relation("MovementApprover")
   purchaseOrders    PurchaseOrder[]
@@ -349,14 +351,20 @@ model Transfer {
   dispatchIdempotencyKey String?        @map("dispatch_idempotency_key") @db.VarChar(200)
   dispatchPayloadHash    String?        @map("dispatch_payload_hash") @db.Char(64)
   dispatchedAt           DateTime       @default(now()) @map("dispatched_at")
-  projectId              String?
-  reservationExpiresAt   DateTime?
+  projectId              String?        @map("project_id")
+  reservationExpiresAt   DateTime?      @map("reservation_expires_at")
+  /// Who reserved the stock, and who released it early (the change request asks for a log).
+  reservedBy             String?        @map("reserved_by")
+  releasedBy             String?        @map("released_by")
+  releasedAt             DateTime?      @map("released_at")
 
   company         Company        @relation(fields: [companyId], references: [id], onDelete: Restrict)
   fromSite        Site           @relation("TransferFrom", fields: [fromSiteId, companyId], references: [id, companyId], onDelete: Restrict)
   toSite          Site?          @relation("TransferTo", fields: [toSiteId, companyId], references: [id, companyId], onDelete: Restrict)
   transitLocation Location?      @relation(fields: [transitLocationId, companyId], references: [id, companyId], onDelete: Restrict)
   loader          AppUser?       @relation(fields: [loadedBy, companyId], references: [id, companyId], onDelete: Restrict)
+  reserver        AppUser?       @relation("TransferReserver", fields: [reservedBy, companyId], references: [id, companyId], onDelete: Restrict)
+  releaser        AppUser?       @relation("TransferReleaser", fields: [releasedBy, companyId], references: [id, companyId], onDelete: Restrict)
   lines           TransferLine[]
 
   @@unique([id, companyId])
@@ -368,21 +376,23 @@ model Transfer {
 }
 
 model TransferLine {
-  id             Int        @id @default(autoincrement())
-  companyId      String     @map("company_id")
-  transferId     Int        @map("transfer_id")
-  itemId         String     @map("item_id")
-  fromLocationId String?    @map("from_location_id")
+  id                Int        @id @default(autoincrement())
+  companyId         String     @map("company_id")
+  transferId        Int        @map("transfer_id")
+  itemId            String     @map("item_id")
+  fromLocationId    String?    @map("from_location_id")
   // TODO: Uncomment when the StockGrade enum is added.
-  grade          StockGrade @default(GOOD)
-  lengthMm       Int?       @map("length_mm")
-  qty            Decimal    @db.Decimal(14, 3)
-  pieces         Int?
-  receivedQty    Decimal?   @map("received_qty") @db.Decimal(14, 3)
-  receivedPieces Int?       @map("received_pieces")
-  shortfallQty   Decimal?   @map("shortfall_qty") @db.Decimal(14, 3)
-  shortReason    String?    @map("short_reason")
-  reservedQty    Decimal?   @map("reserved_qty") @db.Decimal(14, 3)
+  grade             StockGrade @default(GOOD)
+  lengthMm          Int?       @map("length_mm")
+  qty               Decimal    @db.Decimal(14, 3)
+  pieces            Int?
+  receivedQty       Decimal?   @map("received_qty") @db.Decimal(14, 3)
+  receivedPieces    Int?       @map("received_pieces")
+  shortfallQty      Decimal?   @map("shortfall_qty") @db.Decimal(14, 3)
+  shortReason       String?    @map("short_reason")
+  reservedQty       Decimal?   @map("reserved_qty") @db.Decimal(14, 3)
+  /// For a dispatched line taken from a reservation: the reservation line it came from.
+  reservationLineId Int?       @map("reservation_line_id")
 
   company      Company   @relation(fields: [companyId], references: [id], onDelete: Restrict)
   transfer     Transfer  @relation(fields: [transferId, companyId], references: [id, companyId], onDelete: Restrict)
