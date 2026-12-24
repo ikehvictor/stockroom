@@ -361,7 +361,7 @@ export function ReservationsPage() {
                     </td>
                     <td data-label="Action">
                       <button
-                        className="button-small"
+                        className="button-secondary button-small"
                         onClick={() => void openDetails(reservation.id)}
                         disabled={detailLoading}
                       >

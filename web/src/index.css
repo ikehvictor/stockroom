@@ -2251,3 +2251,8 @@ input:disabled {
     grid-template-columns: 1fr;
   }
 }
+/* Receiving: quantity and pieces boxes inside the order's table. */
+.arrived-input {
+  width: 7.5rem;
+  max-width: 100%;
+}
