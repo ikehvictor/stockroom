@@ -34,6 +34,18 @@ export const TEST_USERS: ReadonlyArray<{ suffix: string; name: string; role: Rol
   { suffix: "viewer", name: "Test Viewer", role: "VIEWER", sites: [] },
 ];
 
+/**
+ * A view-only login for whoever reviews the project. Its password is published in the README
+ * on purpose, so it has its own hash and never shares one with another user.
+ */
+export const REVIEWER = {
+  suffix: "reviewer",
+  name: "Project Reviewer",
+  role: "VIEWER" as const,
+  passwordHash:
+    "$argon2id$v=19$m=65536,t=3,p=4$u5U2dOETWbrDAn4gytnadQ$lMDbOtt4xoiiHzweF3YOtHXB6ralmKUKWc45pqIWiZQ",
+};
+
 export interface SetupResult {
   sitesCreated: number;
   locationsCreated: number;
@@ -105,6 +117,14 @@ export async function setupStaging(client: pg.ClientBase, adminLogin: string): P
         );
       }
     }
+
+    const reviewer = await client.query(
+      `INSERT INTO app_user (id, company_id, name, login, password_hash, role)
+       VALUES (gen_random_uuid()::text, $1, $2, $3, $4, $5::"UserRole")
+       ON CONFLICT (login) DO NOTHING`,
+      [companyId, REVIEWER.name, testLogin(adminLogin, REVIEWER.suffix), REVIEWER.passwordHash, REVIEWER.role],
+    );
+    result.usersCreated += reviewer.rowCount ?? 0;
 
     await client.query("COMMIT");
     return result;

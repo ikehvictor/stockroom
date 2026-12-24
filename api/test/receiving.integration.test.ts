@@ -335,6 +335,16 @@ describe("Receiving against a purchase order", () => {
     expect(ids).not.toContain(b.supplierId);
   });
 
+  it("shows orders and suppliers only to the roles that work with them", async () => {
+    const po = await raisePo(a, "5");
+    const read = (path: string, token: string) => request(app).get(`/api/v1${path}`).set(auth(token));
+    for (const path of ["/purchase-orders", `/purchase-orders/${po.id}`, "/suppliers"]) {
+      expect((await read(path, a.tokens.showroomStaff)).status, path).toBe(403);
+    }
+    expect((await read("/purchase-orders", a.tokens.yard)).status).toBe(200);
+    expect((await read("/suppliers", a.tokens.yard)).status).toBe(403);
+  });
+
   it("keeps each company's orders to itself", async () => {
     const po = await raisePo(a, "5");
     const read = await request(app).get(`/api/v1/purchase-orders/${po.id}`).set(auth(b.tokens.admin));

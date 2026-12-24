@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { afterAll, describe, expect, it } from "vitest";
 import { loadEnv } from "../src/config/env.js";
-import { CLIENT_SITES, TEST_USERS, setupStaging, testLogin } from "../src/scripts/setup-staging.js";
+import { CLIENT_SITES, REVIEWER, TEST_USERS, setupStaging, testLogin } from "../src/scripts/setup-staging.js";
 
 const env = loadEnv();
 
@@ -32,7 +32,7 @@ describe("staging setup", () => {
 
     expect(await setupStaging(client, "nobody-admin")).toBeNull();
     const first = await setupStaging(client, adminLogin);
-    expect(first).toEqual({ sitesCreated: 6, locationsCreated: 6, usersCreated: 5 });
+    expect(first).toEqual({ sitesCreated: 6, locationsCreated: 6, usersCreated: 6 });
     expect(await setupStaging(client, adminLogin)).toEqual({ sitesCreated: 0, locationsCreated: 0, usersCreated: 0 });
 
     const sites = await client.query<{ code: string; kind: string }>("SELECT code, kind FROM site WHERE company_id = $1 ORDER BY code", [companyId]);
@@ -45,7 +45,17 @@ describe("staging setup", () => {
     );
     expect(yard.rows[0]).toMatchObject({ role: "YARD_SUPERVISOR", password_hash: "hash-x", sites: ["KP", "UK"] });
     const users = await client.query("SELECT 1 FROM app_user WHERE company_id = $1", [companyId]);
-    expect(users.rowCount).toBe(TEST_USERS.length + 1);
+    expect(users.rowCount).toBe(TEST_USERS.length + 2);
+    // The reviewer's password is public, so it must be view-only and shared with nobody.
+    const reviewer = await client.query("SELECT role, password_hash FROM app_user WHERE login = $1", [
+      testLogin(adminLogin, REVIEWER.suffix),
+    ]);
+    expect(reviewer.rows).toEqual([{ role: "VIEWER", password_hash: REVIEWER.passwordHash }]);
+    const sharing = await client.query("SELECT 1 FROM app_user WHERE company_id = $1 AND password_hash = $2", [
+      companyId,
+      REVIEWER.passwordHash,
+    ]);
+    expect(sharing.rowCount).toBe(1);
   });
 
   it("names test logins after the Administrator's", () => {
