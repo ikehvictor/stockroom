@@ -374,7 +374,7 @@ function Receiving() {
                       </span>
                     </td>
                     <td data-label="Action">
-                      <button type="button" className="button-small" disabled={saving} onClick={() => open(o)}>
+                      <button type="button" className="button-secondary button-small" disabled={saving} onClick={() => open(o)}>
                         {o.status === "OPEN" && canReceiveAt(o.site.id) ? "Receive" : "View"}
                       </button>
                     </td>
