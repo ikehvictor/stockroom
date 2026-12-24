@@ -26,6 +26,13 @@ const NAV: Array<{ heading: string; entries: NavEntry[] }> = [
     entries: [
       { to: "/", label: "Overview", icon: <OverviewIcon />, end: true },
       { to: "/items", label: "Items", icon: <ItemsIcon /> },
+      { to: "/stock", label: "Stock on hand", icon: <LayersIcon /> },
+      {
+        to: "/receiving",
+        label: "Receiving",
+        icon: <LayersIcon />,
+        roles: ["ADMINISTRATOR", "PURCHASE", "YARD_SUPERVISOR", "SHOWROOM_MANAGER"],
+      },
       { to: "/reservations", label: "Reservations", icon: <LayersIcon />, roles: STOCK_MOVERS },
       { to: "/transfers", label: "Transfers", icon: <LayersIcon />, roles: STOCK_MOVERS },
       {

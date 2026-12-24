@@ -14,6 +14,8 @@ import { LoginPage } from "./pages/LoginPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { ReservationsPage } from "./pages/ReservationsPage";
+import { ReceivingPage } from "./pages/ReceivingPage";
+import { StockPage } from "./pages/StockPage";
 import { TransfersPage } from "./pages/TransfersPage";
 import { CountsPage } from "./pages/CountsPage";
 
@@ -41,6 +43,8 @@ function SignedInApp() {
         <Routes>
           <Route path="/" element={<OverviewPage />} />
           <Route path="/items" element={<ItemsPage />} />
+          <Route path="/stock" element={<StockPage />} />
+          <Route path="/receiving" element={<ReceivingPage />} />
           <Route path="/reservations" element={<ReservationsPage />} />
           <Route path="/transfers" element={<TransfersPage />} />
           <Route path="/counts" element={<CountsPage />} />

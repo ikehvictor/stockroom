@@ -66,6 +66,8 @@ interface RequestOptions {
   token?: string;
   body?: BodyInit;
   contentType?: string;
+  /** Sent as Idempotency-Key: the API saves the request once, however often it is sent. */
+  idempotencyKey?: string;
   signal?: AbortSignal;
   timeoutMs?: number;
 }
@@ -80,6 +82,7 @@ async function send(path: string, options: RequestOptions = {}): Promise<Respons
   const headers: Record<string, string> = {};
   if (options.token) headers.Authorization = `Bearer ${options.token}`;
   if (options.contentType) headers["Content-Type"] = options.contentType;
+  if (options.idempotencyKey) headers["Idempotency-Key"] = options.idempotencyKey;
   try {
     const res = await fetch(`${API_BASE}${path}`, {
       method: options.method ?? "GET",
@@ -785,4 +788,123 @@ export async function postCount(
   );
 
   return (await res.json()) as CountSummary;
+}
+/* Stock on hand */
+
+export interface SiteStock {
+  siteId: string;
+  siteCode: string;
+  siteName: string;
+  siteKind: SessionSite["kind"];
+  available: string;
+  good: string;
+  seconds: string;
+  scrap: string;
+}
+
+export interface StockBucket {
+  siteId: string;
+  siteName: string;
+  locationId: string;
+  locationCode: string;
+  grade: StockGrade;
+  lengthMm: number;
+  qty: string;
+  pieces: number;
+}
+
+export interface StockOnHand {
+  productId: string;
+  item: { id: string; code: string; name: string; baseUnit: string; tracksPieces: boolean };
+  available: string;
+  seconds: string;
+  scrap: string;
+  inTransit: string;
+  bySite: SiteStock[];
+  buckets: StockBucket[];
+  /** Places left out because the signed-in person is counting them (blind count). */
+  hiddenBuckets: number;
+}
+
+export function fetchStock(token: string, itemId: string, signal?: AbortSignal): Promise<StockOnHand> {
+  return getJson<StockOnHand>(`/api/v1/stock?productId=${encodeURIComponent(itemId)}`, token, signal);
+}
+
+/* Purchase orders and receiving */
+
+export interface Supplier {
+  id: string;
+  name: string;
+}
+
+export async function fetchSuppliers(token: string, signal?: AbortSignal): Promise<Supplier[]> {
+  return (await getJson<{ suppliers: Supplier[] }>("/api/v1/suppliers", token, signal)).suppliers;
+}
+
+export interface PurchaseOrderLine {
+  id: string;
+  itemId: string;
+  itemCode: string;
+  itemName: string;
+  baseUnit: string;
+  orderedQty: string;
+  receivedQty: string;
+  openQty: string;
+}
+
+export interface PurchaseOrder {
+  id: string;
+  number: string;
+  status: "OPEN" | "CLOSED";
+  supplier: Supplier;
+  site: { id: string; name: string };
+  createdAt: string;
+  lines: PurchaseOrderLine[];
+}
+
+export async function fetchPurchaseOrders(token: string, signal?: AbortSignal): Promise<PurchaseOrder[]> {
+  return (await getJson<{ purchaseOrders: PurchaseOrder[] }>("/api/v1/purchase-orders", token, signal)).purchaseOrders;
+}
+
+export interface CreatePurchaseOrderInput {
+  number: string;
+  supplierId: string;
+  siteId: string;
+  lines: Array<{ itemId: string; orderedQty: string }>;
+}
+
+export async function createPurchaseOrder(token: string, input: CreatePurchaseOrderInput): Promise<PurchaseOrder> {
+  const res = await send("/api/v1/purchase-orders", {
+    method: "POST",
+    token,
+    contentType: "application/json",
+    body: JSON.stringify(input),
+  });
+  return (await res.json()) as PurchaseOrder;
+}
+
+export interface CreateReceiptInput {
+  purchaseOrderId: string;
+  slipNo?: string;
+  grossKg?: string;
+  tareKg?: string;
+  invoiceKg?: string;
+  lines: Array<{ poLineId: string; qty: string; pieces?: number }>;
+}
+
+export interface ReceiptResult {
+  receipt: { id: string; netKg: string | null; invoiceKg: string | null; weightFlag: boolean };
+  purchaseOrder: PurchaseOrder;
+}
+
+/** `key` stays the same when a receipt is sent again, so a lost answer never receives twice. */
+export async function createReceipt(token: string, input: CreateReceiptInput, key: string): Promise<ReceiptResult> {
+  const res = await send("/api/v1/receipts", {
+    method: "POST",
+    token,
+    contentType: "application/json",
+    idempotencyKey: key,
+    body: JSON.stringify(input),
+  });
+  return (await res.json()) as ReceiptResult;
 }
