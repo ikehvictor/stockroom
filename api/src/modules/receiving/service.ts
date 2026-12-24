@@ -93,6 +93,8 @@ export interface PoLineDTO {
   itemCode: string;
   itemName: string;
   baseUnit: string;
+  /** Counted in pieces as well as weight, so a receipt must give both. */
+  tracksPieces: boolean;
   orderedQty: string;
   receivedQty: string;
   /** Still to come: ordered minus received. */
@@ -135,7 +137,7 @@ const purchaseOrderInclude = {
   site: { select: { id: true, name: true } },
   lines: {
     orderBy: { id: "asc" },
-    include: { item: { select: { code: true, name: true, baseUnit: true } } },
+    include: { item: { select: { code: true, name: true, baseUnit: true, tracksPieces: true } } },
   },
 } satisfies Prisma.PurchaseOrderInclude;
 
@@ -164,6 +166,7 @@ function formatPurchaseOrder(po: PurchaseOrderRecord): PurchaseOrderDTO {
       itemCode: line.item.code,
       itemName: line.item.name,
       baseUnit: line.item.baseUnit,
+      tracksPieces: line.item.tracksPieces,
       orderedQty: qtyText(line.orderedQty)!,
       receivedQty: qtyText(line.receivedQty)!,
       openQty: qtyText(new Decimal(line.orderedQty.toString()).minus(line.receivedQty.toString()))!,

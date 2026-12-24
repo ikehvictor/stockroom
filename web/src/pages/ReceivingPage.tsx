@@ -14,7 +14,7 @@ import {
   type Supplier,
   type UserRole,
 } from "../lib/api";
-import { useItemLookup, useSites } from "../lib/lookups";
+import { useSites } from "../lib/lookups";
 
 /** The API checks these too; the screen only hides what a role cannot do. */
 const ORDER_ROLES: UserRole[] = ["ADMINISTRATOR", "PURCHASE"];
@@ -29,7 +29,7 @@ interface OrderLineDraft {
 const emptyOrderLine = (): OrderLineDraft => ({ key: nextLineKey++, item: null, qty: "" });
 
 interface ReceiptDraft {
-  /** One key per opened form: sending the same form again never receives the goods twice. */
+  /** Stays the same until the API gives a clear answer, so sending again never receives the goods twice. */
   key: string;
   qty: Record<string, string>;
   pieces: Record<string, string>;
@@ -47,6 +47,8 @@ const emptyReceipt = (): ReceiptDraft => ({
   tareKg: "",
   invoiceKg: "",
 });
+
+const BLANK_RECEIPT = emptyReceipt();
 
 /** Purchase orders, and receiving part or all of one. The API refuses more than was ordered. */
 export function ReceivingPage() {
@@ -76,11 +78,16 @@ function Receiving() {
   const [lines, setLines] = useState<OrderLineDraft[]>([emptyOrderLine()]);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [receipt, setReceipt] = useState<ReceiptDraft>(emptyReceipt);
+  // Kept per order: closing and reopening an order after a lost answer must reuse its key.
+  const [drafts, setDrafts] = useState<Record<string, ReceiptDraft>>({});
+  const [loadError, setLoadError] = useState("");
   const detailRef = useRef<HTMLElement>(null);
 
   const selected = orders?.find((o) => o.id === selectedId) ?? null;
-  const items = useItemLookup(token, selected?.lines.map((l) => l.itemId) ?? []);
+  const receipt = (selected && drafts[selected.id]) || BLANK_RECEIPT;
+  const setReceipt = (change: (r: ReceiptDraft) => ReceiptDraft) => {
+    if (selected) setDrafts((c) => ({ ...c, [selected.id]: change(c[selected.id] ?? emptyReceipt()) }));
+  };
 
   const failed = useCallback(
     (err: unknown) => {
@@ -94,12 +101,16 @@ function Receiving() {
     async (signal?: AbortSignal) => {
       try {
         const next = await fetchPurchaseOrders(token, signal);
-        if (!signal?.aborted) setOrders(next);
+        if (signal?.aborted) return;
+        setOrders(next);
+        setLoadError("");
       } catch (err) {
-        if (!signal?.aborted) failed(err);
+        if (signal?.aborted) return;
+        if (err instanceof ApiError && err.status === 401) expire();
+        else setLoadError(err instanceof ApiError ? err.message : "Purchase orders could not be loaded.");
       }
     },
-    [token, failed],
+    [token, expire],
   );
 
   useEffect(() => {
@@ -124,7 +135,7 @@ function Receiving() {
 
   function open(order: PurchaseOrder) {
     setSelectedId(order.id);
-    setReceipt(emptyReceipt());
+    setDrafts((c) => (c[order.id] ? c : { ...c, [order.id]: emptyReceipt() }));
     setOrdering(false);
     setError("");
     setNotice("");
@@ -189,19 +200,38 @@ function Receiving() {
         receipt.key,
       );
       setOrders((current) => (current ?? []).map((o) => (o.id === result.purchaseOrder.id ? result.purchaseOrder : o)));
-      setReceipt(emptyReceipt());
+      setDrafts((c) => ({ ...c, [selected.id]: emptyReceipt() }));
       setNotice(
         result.receipt.weightFlag
           ? `Received. The weighbridge weight (${result.receipt.netKg} kg) differs from the invoice (${result.receipt.invoiceKg} kg) by more than 0.5%, so it is flagged for Purchase.`
           : "Received. Stock is updated.",
       );
     } catch (err) {
-      failed(err);
+      if (err instanceof ApiError && err.code === "idempotency_key_reused") {
+        // The earlier try was saved after all; this form no longer matches it.
+        setDrafts((c) => ({ ...c, [selected.id]: emptyReceipt() }));
+        setError("Your earlier receipt was already saved. Check the received quantities, then enter only what is new.");
+        void load();
+      } else if (err instanceof ApiError && (err.status === 0 || err.status >= 500)) {
+        setError(`${err.message} Your receipt may or may not be saved. Press Receive goods again without changing it: it is only ever saved once.`);
+        void load();
+      } else failed(err);
     } finally {
       setSaving(false);
     }
   }
 
+  // Shown next to the form in use: the open order is far below the top of the page.
+  const messages = (
+    <>
+      {error && (
+        <p role="alert" className="reservation-error">
+          {error}
+        </p>
+      )}
+      {notice && <p role="status">{notice}</p>}
+    </>
+  );
   const receivable = selected !== null && selected.status === "OPEN" && canReceiveAt(selected.site.id);
 
   return (
@@ -215,6 +245,7 @@ function Receiving() {
             <button
               type="button"
               className="button-primary"
+              disabled={saving}
               onClick={() => {
                 setOrdering((v) => !v);
                 setSelectedId(null);
@@ -227,12 +258,7 @@ function Receiving() {
         }
       />
 
-      {error && (
-        <p role="alert" className="reservation-error">
-          {error}
-        </p>
-      )}
-      {notice && <p role="status">{notice}</p>}
+      {!selected && messages}
 
       {ordering && (
         <section className="panel reservation-form-panel">
@@ -313,8 +339,13 @@ function Receiving() {
             Refresh
           </button>
         </div>
+        {loadError && (
+          <p role="alert" className="reservation-error">
+            {loadError}
+          </p>
+        )}
         {orders === null ? (
-          !error && <p>Loading purchase orders…</p>
+          !loadError && <p>Loading purchase orders…</p>
         ) : orders.length === 0 ? (
           <p>No purchase orders yet.</p>
         ) : (
@@ -343,7 +374,7 @@ function Receiving() {
                       </span>
                     </td>
                     <td data-label="Action">
-                      <button type="button" className="button-small" onClick={() => open(o)}>
+                      <button type="button" className="button-small" disabled={saving} onClick={() => open(o)}>
                         {o.status === "OPEN" && canReceiveAt(o.site.id) ? "Receive" : "View"}
                       </button>
                     </td>
@@ -364,7 +395,7 @@ function Receiving() {
                 {selected.supplier.name} to {selected.site.name}
               </p>
             </div>
-            <button type="button" className="button-ghost" onClick={() => setSelectedId(null)}>
+            <button type="button" className="button-ghost" disabled={saving} onClick={() => setSelectedId(null)}>
               Close
             </button>
           </div>
@@ -394,6 +425,7 @@ function Receiving() {
                       {receivable && (
                         <td data-label="Arrived now">
                           <input
+                            className="arrived-input"
                             type="number"
                             min="0"
                             step="any"
@@ -401,8 +433,9 @@ function Receiving() {
                             value={receipt.qty[l.id] ?? ""}
                             onChange={(e) => setReceipt((r) => ({ ...r, qty: { ...r.qty, [l.id]: e.target.value } }))}
                           />
-                          {items.get(l.itemId)?.tracksPieces && (
+                          {l.tracksPieces && (
                             <input
+                              className="arrived-input"
                               type="number"
                               min="1"
                               step="1"
@@ -453,6 +486,7 @@ function Receiving() {
                 </div>
               </>
             )}
+            {messages}
           </form>
         </section>
       )}

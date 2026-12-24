@@ -5,7 +5,7 @@ import { SessionContext } from "../app/session";
 import type { Session, UserRole } from "../lib/api";
 import { ReceivingPage } from "./ReceivingPage";
 
-const line = { id: "l1", itemId: "i1", itemCode: "ITM-1", itemName: "Tile", baseUnit: "BOX", orderedQty: "10", receivedQty: "0", openQty: "10" };
+const line = { id: "l1", itemId: "i1", itemCode: "ITM-1", itemName: "Tile", baseUnit: "BOX", tracksPieces: false, orderedQty: "10", receivedQty: "0", openQty: "10" };
 const order = {
   id: "po1", number: "PO-1", status: "OPEN", supplier: { id: "s1", name: "Supplier A" },
   site: { id: "yard", name: "Ukkadam Yard" }, createdAt: "2026-12-21T10:00:00Z", lines: [line],
@@ -58,6 +58,24 @@ describe("ReceivingPage", () => {
     expect(sent[1]!.body).toEqual({ purchaseOrderId: "po1", lines: [{ poLineId: "l1", qty: "4" }] });
     expect(sent[0]!.key).toBeTruthy();
     expect(sent[1]!.key).toBe(sent[0]!.key);
+  });
+
+  it("reuses the same key when the order is closed and reopened after a lost answer", async () => {
+    const sent = show("YARD_SUPERVISOR", ["yard"], [
+      () => json(503, { error: "unavailable", message: "Try later" }),
+      () => json(200, { receipt: { id: "r", netKg: null, invoiceKg: null, weightFlag: false }, purchaseOrder: order }),
+    ]);
+    fireEvent.click(await screen.findByRole("button", { name: "Receive" }));
+    fireEvent.change(screen.getByLabelText(/Quantity arrived of ITM-1/), { target: { value: "4" } });
+    fireEvent.click(screen.getByRole("button", { name: "Receive goods" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("only ever saved once");
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.click(screen.getByRole("button", { name: "Receive" }));
+    expect(screen.getByLabelText(/Quantity arrived of ITM-1/)).toHaveValue(4);
+    fireEvent.click(screen.getByRole("button", { name: "Receive goods" }));
+    await screen.findByRole("status");
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toEqual(sent[0]);
   });
 
   it("lets Purchase raise orders but not receive", async () => {

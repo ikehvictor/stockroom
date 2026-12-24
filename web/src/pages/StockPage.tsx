@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useSession } from "../app/session";
 import { ItemSearchSelect } from "../components/pickers";
 import { PageHeader } from "../components/ui";
@@ -13,18 +13,22 @@ export function StockPage() {
   const [stock, setStock] = useState<StockOnHand | null>(null);
   const [error, setError] = useState("");
   const itemId = item?.id ?? null;
+  // Only the newest request may change the page; an older answer arriving late is dropped.
+  const latest = useRef(0);
 
   /** Reads the figures again. Live updates can call this when the item's stock changes. */
   const reload = useCallback(
     async (signal?: AbortSignal) => {
+      const request = ++latest.current;
       if (!itemId) return;
+      const stale = () => signal?.aborted || request !== latest.current;
       try {
         const next = await fetchStock(session.token, itemId, signal);
-        if (signal?.aborted) return;
+        if (stale()) return;
         setStock(next);
         setError("");
       } catch (err) {
-        if (signal?.aborted) return;
+        if (stale()) return;
         if (err instanceof ApiError && err.status === 401) {
           expire();
           return;
@@ -37,7 +41,7 @@ export function StockPage() {
 
   useEffect(() => {
     const ctrl = new AbortController();
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- state is set after the request answers
+     
     void reload(ctrl.signal);
     return () => ctrl.abort();
   }, [reload]);

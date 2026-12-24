@@ -847,6 +847,7 @@ export interface PurchaseOrderLine {
   itemCode: string;
   itemName: string;
   baseUnit: string;
+  tracksPieces: boolean;
   orderedQty: string;
   receivedQty: string;
   openQty: string;
