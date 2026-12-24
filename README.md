@@ -57,6 +57,18 @@ npm test          # API tests need `docker compose up -d` first
 npm run build
 ```
 
+## Try it
+
+Open <https://stockroom-staging-t0cb.onrender.com> and sign in with the view-only test account:
+
+| Login | Password |
+|---|---|
+| `staging-reviewer` | `review-f2ee8433dfa2` |
+
+It can look at items and stock, and cannot change anything. Search for `ITM-00006` under
+**Stock on hand** to see an item with stock. The first page can take up to a minute to open,
+because the free server sleeps when unused.
+
 ## Staging on Render
 
 Staging runs from [`render.yaml`](render.yaml), a Render Blueprint. It creates:

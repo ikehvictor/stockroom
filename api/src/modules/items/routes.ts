@@ -1,8 +1,9 @@
 import { Router, type NextFunction, type Request, type RequestHandler, type Response } from "express";
 import { z } from "zod";
-import type { PrismaClient } from "../../generated/prisma/client.js";
+import type { PrismaClient, UserRole } from "../../generated/prisma/client.js";
 import { HttpError } from "../../lib/http-errors.js";
 import { CompanyTransactionBusyError, withCompany } from "../../lib/with-company.js";
+import { PO_CREATE_ROLES } from "../receiving/service.js";
 
 export interface ItemsRouterDeps {
   /** Restricted stockroom_app client; row-level security limits reads to the caller's company. */
@@ -210,6 +211,11 @@ export function createItemsRouter(deps: ItemsRouterDeps): Router {
   // The company's suppliers, for raising a purchase order (the item file creates them by name).
   router.get("/suppliers", signedIn, async (_req: Request, res: Response, next: NextFunction) => {
     const companyId = companyOf(res) as string;
+    const role = (res.locals as { auth?: { role?: UserRole } }).auth?.role;
+    if (!role || !PO_CREATE_ROLES.includes(role)) {
+      next(new HttpError(403, "role_not_authorized", "Only an Administrator or Purchase can see suppliers"));
+      return;
+    }
     try {
       const suppliers = await withCompany(deps.prisma as PrismaClient, companyId, (tx) =>
         tx.supplier.findMany({ where: { companyId }, select: { id: true, name: true }, orderBy: { name: "asc" } }),

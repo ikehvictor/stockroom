@@ -29,6 +29,15 @@ export const RECEIVE_ROLES: readonly UserRole[] = [
   UserRole.SHOWROOM_MANAGER,
 ];
 
+/** Who may read purchase orders: those who raise or receive them. */
+export const PO_READ_ROLES: readonly UserRole[] = [...new Set([...PO_CREATE_ROLES, ...RECEIVE_ROLES])];
+
+function assertCanReadOrders(ctx: AuthContext): void {
+  if (!PO_READ_ROLES.includes(ctx.role)) {
+    throw new LedgerForbiddenError("role_not_authorized", "Your role cannot see purchase orders");
+  }
+}
+
 /** Net weight and invoice weight may differ by this much before Purchase is told (rule 8). */
 const WEIGHT_TOLERANCE = new Decimal("0.005");
 
@@ -314,6 +323,7 @@ export async function getPurchaseOrder(
   ctx: AuthContext,
   id: string,
 ): Promise<PurchaseOrderDTO> {
+  assertCanReadOrders(ctx);
   return runLedgerTransaction(prisma, ctx.companyId, async (tx) =>
     formatPurchaseOrder(await loadPurchaseOrder(tx, ctx.companyId, id)),
   );
@@ -324,6 +334,7 @@ export async function listPurchaseOrders(
   ctx: AuthContext,
   status?: PurchaseOrderStatus,
 ): Promise<PurchaseOrderDTO[]> {
+  assertCanReadOrders(ctx);
   return runLedgerTransaction(prisma, ctx.companyId, async (tx) => {
     const orders = await tx.purchaseOrder.findMany({
       where: { companyId: ctx.companyId, ...(status ? { status } : {}) },
