@@ -67,7 +67,14 @@ interface LockedBalanceRow {
   qty: string;
   pieces: number;
   tracks_pieces: boolean;
+  cost_value?: string;
   version: number;
+}
+
+const COST_VALUE_SCALE = 4;
+
+function roundCost(value: Decimal): Decimal {
+  return Decimal.max(value, 0).toDecimalPlaces(COST_VALUE_SCALE, Decimal.ROUND_HALF_UP);
 }
 
 interface LedgerSumRow {
@@ -138,7 +145,7 @@ const SPLIT_WEIGHT_AND_PIECES: ReadonlySet<MovementType> = new Set([
 ]);
 
 /** Quantity of a bucket held by reservations that have not expired or been released. */
-async function reservedQtyFor(
+export async function reservedQtyFor(
   tx: Prisma.TransactionClient,
   companyId: string,
   b: { itemId: string; siteId: string; locationId: string; grade: StockGrade; lengthMm: number },
@@ -543,10 +550,11 @@ export async function postMovement(
       tracksPieces: boolean;
       deltaQty: Decimal;
       deltaPieces: number;
+      lineIndices: number[];
     }
   >();
 
-  for (const line of resolvedLines) {
+  for (const [index, line] of resolvedLines.entries()) {
     const item = itemById.get(line.itemId)!;
     const key = bucketKey(line.itemId, line.siteId, line.locationId, line.grade, line.lengthMm);
     const existing = bucketMap.get(key);
@@ -554,6 +562,7 @@ export async function postMovement(
     if (existing) {
       existing.deltaQty = existing.deltaQty.plus(line.qty);
       existing.deltaPieces += linePieces;
+      existing.lineIndices.push(index);
     } else {
       bucketMap.set(key, {
         itemId: line.itemId,
@@ -564,6 +573,7 @@ export async function postMovement(
         tracksPieces: item.tracksPieces,
         deltaQty: line.qty,
         deltaPieces: linePieces,
+        lineIndices: [index],
       });
     }
   }
@@ -572,7 +582,12 @@ export async function postMovement(
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([, bucket]) => bucket);
 
-  const pendingBalanceUpdates: Array<{ id: string; nextQty: string; nextPieces: number }> = [];
+  const pendingBalanceUpdates: Array<{
+    id: string;
+    nextQty: string;
+    nextPieces: number;
+    nextCostValue: string;
+  }> = [];
 
   for (const bucket of sortedBuckets) {
     // Ensure bucket row exists before locking with FOR UPDATE.
@@ -590,7 +605,7 @@ export async function postMovement(
     `;
 
     const lockedRows = await tx.$queryRaw<LockedBalanceRow[]>`
-      SELECT "id", "qty"::text AS "qty", "pieces", "tracks_pieces", "version"
+      SELECT "id", "qty"::text AS "qty", "pieces", "tracks_pieces", "cost_value"::text AS "cost_value", "version"
       FROM "stock_balance"
       WHERE "company_id" = ${ctx.companyId}
         AND "item_id" = ${bucket.itemId}
@@ -661,10 +676,55 @@ export async function postMovement(
       );
     }
 
+    // Maintain weighted-average bucket cost value (design.md §4.5, rule 4) atomically under the same row lock.
+    let runningQty = currentQty;
+    let runningCostValue = Decimal.max(new Decimal(locked.cost_value ?? "0"), 0);
+
+    for (let position = 0; position < bucket.lineIndices.length; position += 1) {
+      const lineIndex = bucket.lineIndices[position]!;
+      const line = resolvedLines[lineIndex]!;
+      const nextLineQty = runningQty.plus(line.qty);
+      const isFinalBucketLine = position === bucket.lineIndices.length - 1;
+
+      if (line.qty.isPositive()) {
+        if (line.unitCost !== null) {
+          runningCostValue = runningCostValue.plus(line.qty.mul(line.unitCost));
+        }
+        runningQty = nextLineQty;
+      } else if (line.qty.isNegative()) {
+        const outQty = line.qty.neg();
+        const hasPositiveCost = runningQty.gt(0) && runningCostValue.gt(0);
+
+        // Reversals of costed incoming receipts carry their original explicit unitCost unless emptying the bucket.
+        if (input.type === MovementType.REVERSAL && line.unitCost !== null) {
+          const deducted =
+            nextLineQty.isZero() && isFinalBucketLine
+              ? runningCostValue
+              : Decimal.min(runningCostValue, outQty.mul(line.unitCost));
+          runningCostValue = Decimal.max(runningCostValue.minus(deducted), 0);
+        } else {
+          const avgUnitCost = hasPositiveCost ? runningCostValue.div(runningQty) : new Decimal(0);
+          if (hasPositiveCost && line.unitCost === null) {
+            line.unitCost = avgUnitCost.toDecimalPlaces(COST_VALUE_SCALE, Decimal.ROUND_HALF_UP);
+          }
+          const deducted =
+            nextLineQty.lte(0) && (isFinalBucketLine || nextQty.isZero())
+              ? runningCostValue
+              : Decimal.min(runningCostValue, outQty.mul(avgUnitCost));
+          runningCostValue = Decimal.max(runningCostValue.minus(deducted), 0);
+        }
+
+        runningQty = nextLineQty;
+      }
+    }
+
+    const nextCostValue = nextQty.isZero() ? new Decimal(0) : roundCost(runningCostValue);
+
     pendingBalanceUpdates.push({
       id: locked.id,
       nextQty: nextQty.toFixed(3),
       nextPieces,
+      nextCostValue: nextCostValue.toFixed(COST_VALUE_SCALE),
     });
   }
 
@@ -717,6 +777,7 @@ export async function postMovement(
       data: {
         qty: update.nextQty,
         pieces: update.nextPieces,
+        costValue: update.nextCostValue,
         version: { increment: 1 },
       },
     });

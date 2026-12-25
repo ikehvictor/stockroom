@@ -9,14 +9,17 @@ import {
   UserRole,
   type PrismaClient,
 } from "../src/generated/prisma/client.js";
+import { Decimal } from "decimal.js";
 import {
   getMovementById,
   getStockOnHand,
   listMovements,
   postMovement,
+  reverseMovement,
   runLedgerTransaction,
 } from "../src/modules/ledger/service.js";
 import {
+  InsufficientStockError,
   LedgerBusyError,
   LedgerForbiddenError,
   LedgerNotFoundError,
@@ -129,7 +132,7 @@ describe("ledger route security and append-only surface", () => {
 
       expect(tx.stockBalance.update).toHaveBeenCalledWith(
         expect.objectContaining({
-          data: { qty: nextQty, pieces: nextPieces, version: { increment: 1 } },
+          data: { qty: nextQty, pieces: nextPieces, costValue: "0.0000", version: { increment: 1 } },
         }),
       );
     },
@@ -909,5 +912,520 @@ describe("ledger route security and append-only surface", () => {
     expect(movementCreate).toHaveBeenCalledTimes(1);
     expect(movementLineCreateManyAndReturn).toHaveBeenCalledTimes(1);
     expect(stockBalanceUpdate).toHaveBeenCalledTimes(1);
+  });
+});
+
+interface InMemoryBucket {
+  id: string;
+  itemId: string;
+  siteId: string;
+  locationId: string;
+  grade: StockGrade;
+  lengthMm: number;
+  qty: string;
+  pieces: number;
+  tracksPieces: boolean;
+  costValue: string;
+  version: number;
+}
+
+interface InMemoryMovement {
+  id: string;
+  seq: bigint;
+  companyId: string;
+  type: MovementType;
+  reference: string | null;
+  idempotencyKey: string | null;
+  reasonCode: string | null;
+  note: string | null;
+  userId: string;
+  approvedBy: string | null;
+  createdAt: Date;
+  reversesId: string | null;
+  lines: Array<{
+    id: string;
+    companyId: string;
+    movementId: string;
+    itemId: string;
+    siteId: string;
+    locationId: string;
+    grade: StockGrade;
+    lengthMm: number;
+    qty: Prisma.Decimal;
+    pieces: number | null;
+    unitCost: Prisma.Decimal | null;
+  }>;
+}
+
+function createInMemoryLedgerHarness() {
+  const buckets = new Map<string, InMemoryBucket>();
+  const movements: InMemoryMovement[] = [];
+  let seqCounter = 1n;
+  let lockChain = Promise.resolve();
+
+  function keyOf(itemId: string, siteId: string, locationId: string, grade: StockGrade, lengthMm: number): string {
+    return `${itemId}|${siteId}|${locationId}|${grade}|${lengthMm}`;
+  }
+
+  function cloneState() {
+    return {
+      buckets: new Map([...buckets.entries()].map(([k, v]) => [k, { ...v }])),
+      movementCount: movements.length,
+    };
+  }
+
+  function restoreState(snapshot: ReturnType<typeof cloneState>) {
+    buckets.clear();
+    for (const [k, v] of snapshot.buckets.entries()) buckets.set(k, v);
+    movements.length = snapshot.movementCount;
+  }
+
+  async function runTx<T>(fn: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const prev = lockChain;
+    lockChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+
+    const snapshot = cloneState();
+    let currentInsertBucket: { key: string; tracksPieces: boolean } | null = null;
+    let currentSelectKey: string | null = null;
+
+    const tx = {
+      appUser: {
+        findUnique: vi.fn(async ({ where }: { where: { id_companyId: { id: string } } }) => ({
+          id: where.id_companyId.id,
+          active: true,
+        })),
+      },
+      item: {
+        findMany: vi.fn(async ({ where }: { where: { id: { in: string[] } } }) =>
+          where.id.in.map((id) => ({ id, tracksPieces: false, active: true, categoryId: "cat-1" })),
+        ),
+      },
+      site: {
+        findMany: vi.fn(async ({ where }: { where: { id: { in: string[] } } }) =>
+          where.id.in.map((id) => ({ id, kind: SiteKind.YARD, active: true })),
+        ),
+      },
+      location: {
+        findMany: vi.fn(async () => [{ id: "loc-1", siteId: "site-1", active: true }]),
+      },
+      count: {
+        findMany: vi.fn(async () => []),
+      },
+      $executeRaw: vi.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const sql = strings.join("?");
+        if (sql.includes('INSERT INTO "stock_balance"')) {
+          const itemId = String(values[2]);
+          const siteId = String(values[3]);
+          const locationId = String(values[4]);
+          const grade = values[5] as StockGrade;
+          const lengthMm = Number(values[6]);
+          const tracksPieces = Boolean(values[7]);
+          const key = keyOf(itemId, siteId, locationId, grade, lengthMm);
+          currentInsertBucket = { key, tracksPieces };
+          if (!buckets.has(key)) {
+            buckets.set(key, {
+              id: `bal-${buckets.size + 1}`,
+              itemId,
+              siteId,
+              locationId,
+              grade,
+              lengthMm,
+              qty: "0",
+              pieces: 0,
+              tracksPieces,
+              costValue: "0",
+              version: 0,
+            });
+          }
+          return 1;
+        }
+        return 0;
+      }),
+      $queryRaw: vi.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const sql = strings.join("?");
+        if (sql.includes('FROM "transfer_line"')) {
+          return [{ reserved: "0" }];
+        }
+        if (sql.includes('FROM "stock_balance"') && sql.includes("FOR UPDATE")) {
+          const itemId = String(values[1]);
+          const siteId = String(values[2]);
+          const locationId = String(values[3]);
+          const grade = values[4] as StockGrade;
+          const lengthMm = Number(values[5]);
+          const key = keyOf(itemId, siteId, locationId, grade, lengthMm);
+          currentSelectKey = key;
+          const bucket = buckets.get(key) ?? currentInsertBucket;
+          const row = buckets.get(key);
+          if (!row && !bucket) return [];
+          const b = row!;
+          return [
+            {
+              id: b.id,
+              qty: b.qty,
+              pieces: b.pieces,
+              tracks_pieces: b.tracksPieces,
+              cost_value: b.costValue,
+              version: b.version,
+            },
+          ];
+        }
+        return [];
+      }),
+      movement: {
+        findUnique: vi.fn(
+          async ({
+            where,
+          }: {
+            where: {
+              id_companyId?: { id: string };
+              companyId_idempotencyKey?: { idempotencyKey: string };
+              reversesId_companyId?: { reversesId: string };
+            };
+          }) => {
+            if (where.id_companyId) {
+              return movements.find((m) => m.id === where.id_companyId!.id) ?? null;
+            }
+            if (where.companyId_idempotencyKey) {
+              return (
+                movements.find((m) => m.idempotencyKey === where.companyId_idempotencyKey!.idempotencyKey) ?? null
+              );
+            }
+            if (where.reversesId_companyId) {
+              return movements.find((m) => m.reversesId === where.reversesId_companyId!.reversesId) ?? null;
+            }
+            return null;
+          },
+        ),
+        create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
+          const created: InMemoryMovement = {
+            id: `mov-${movements.length + 1}`,
+            seq: seqCounter++,
+            companyId: String(data.companyId),
+            type: data.type as MovementType,
+            reference: (data.reference as string | null) ?? null,
+            idempotencyKey: (data.idempotencyKey as string | null) ?? null,
+            reasonCode: (data.reasonCode as string | null) ?? null,
+            note: (data.note as string | null) ?? null,
+            userId: String(data.userId),
+            approvedBy: (data.approvedBy as string | null) ?? null,
+            createdAt: new Date("2026-12-25T10:00:00.000Z"),
+            reversesId: (data.reversesId as string | null) ?? null,
+            lines: [],
+          };
+          movements.push(created);
+          return created;
+        }),
+      },
+      movementLine: {
+        createManyAndReturn: vi.fn(async ({ data }: { data: Array<Record<string, unknown>> }) => {
+          const mov = movements[movements.length - 1]!;
+          const createdLines = data.map((line, index) => ({
+            id: `ml-${mov.id}-${index + 1}`,
+            companyId: String(line.companyId),
+            movementId: String(line.movementId),
+            itemId: String(line.itemId),
+            siteId: String(line.siteId),
+            locationId: String(line.locationId),
+            grade: line.grade as StockGrade,
+            lengthMm: Number(line.lengthMm),
+            qty: new Prisma.Decimal(String(line.qty)),
+            pieces: line.pieces === null ? null : Number(line.pieces),
+            unitCost: line.unitCost === null ? null : new Prisma.Decimal(String(line.unitCost)),
+          }));
+          mov.lines = createdLines;
+          return createdLines;
+        }),
+      },
+      stockBalance: {
+        update: vi.fn(
+          async ({
+            where,
+            data,
+          }: {
+            where: { id: string };
+            data: { qty: string; pieces: number; costValue: string };
+          }) => {
+            for (const b of buckets.values()) {
+              if (b.id === where.id) {
+                b.qty = data.qty;
+                b.pieces = data.pieces;
+                b.costValue = data.costValue;
+                b.version += 1;
+                return b;
+              }
+            }
+            if (currentSelectKey && buckets.has(currentSelectKey)) {
+              const b = buckets.get(currentSelectKey)!;
+              b.qty = data.qty;
+              b.pieces = data.pieces;
+              b.costValue = data.costValue;
+              b.version += 1;
+              return b;
+            }
+            return {};
+          },
+        ),
+      },
+    } as unknown as Prisma.TransactionClient;
+
+    try {
+      return await fn(tx);
+    } catch (err) {
+      restoreState(snapshot);
+      throw err;
+    } finally {
+      release();
+    }
+  }
+
+  return {
+    runTx,
+    getBucket: (grade: StockGrade = StockGrade.GOOD) => buckets.get(keyOf("item-1", "site-1", "loc-1", grade, 0)),
+    getMovementCount: () => movements.length,
+  };
+}
+
+describe("weighted-average stock cost maintenance", () => {
+  const adminCtx = {
+    companyId: "comp-1",
+    userId: "admin-1",
+    role: UserRole.ADMINISTRATOR,
+    allowedSiteIds: ["site-1"],
+  };
+
+  it("handles explicit unitCost receipts, null unitCost receipts, and weighted-average issues", async () => {
+    const h = createInMemoryLedgerHarness();
+
+    // 1. Incoming with explicit unitCost: 10 @ 100 -> costValue 1000.0000
+    await h.runTx((tx) =>
+      postMovement(tx, adminCtx, {
+        type: MovementType.RECEIPT,
+        lines: [{ itemId: "item-1", siteId: "site-1", locationId: "loc-1", qty: "10", unitCost: "100" }],
+      }),
+    );
+    expect(h.getBucket()).toMatchObject({ qty: "10.000", costValue: "1000.0000" });
+
+    // 2. Multiple receipts at different costs: +10 @ 200 -> qty 20, costValue 3000.0000 (avg 150)
+    await h.runTx((tx) =>
+      postMovement(tx, adminCtx, {
+        type: MovementType.RECEIPT,
+        lines: [{ itemId: "item-1", siteId: "site-1", locationId: "loc-1", qty: "10", unitCost: "200" }],
+      }),
+    );
+    expect(h.getBucket()).toMatchObject({ qty: "20.000", costValue: "3000.0000" });
+
+    // 3. Incoming with null/missing unitCost contributes zero cost, adjusting weighted average: +10 @ null -> qty 30, costValue 3000.0000 (avg 100)
+    const nullCostMov = await h.runTx((tx) =>
+      postMovement(tx, adminCtx, {
+        type: MovementType.RECEIPT,
+        lines: [{ itemId: "item-1", siteId: "site-1", locationId: "loc-1", qty: "10" }],
+      }),
+    );
+    expect(nullCostMov.movement.lines[0]?.unitCost).toBeNull();
+    expect(h.getBucket()).toMatchObject({ qty: "30.000", costValue: "3000.0000" });
+
+    // 4. Partial outgoing issue deducts proportional average cost and sets outgoing unitCost
+    const issueMov = await h.runTx((tx) =>
+      postMovement(tx, adminCtx, {
+        type: MovementType.ISSUE,
+        lines: [{ itemId: "item-1", siteId: "site-1", locationId: "loc-1", qty: "-6" }],
+      }),
+    );
+    expect(issueMov.movement.lines[0]?.unitCost).toBe("100");
+    expect(h.getBucket()).toMatchObject({ qty: "24.000", costValue: "2400.0000" });
+
+    // 5. Reversal of outgoing issue restores exact quantity and cost
+    const revMov = await h.runTx((tx) => reverseMovement(tx, adminCtx, issueMov.movement.id));
+    expect(revMov.movement.lines[0]?.qty).toBe("6");
+    expect(revMov.movement.lines[0]?.unitCost).toBe("100");
+    expect(h.getBucket()).toMatchObject({ qty: "30.000", costValue: "3000.0000" });
+
+    // 6. Full bucket depletion removes all remaining costValue cleanly
+    await h.runTx((tx) =>
+      postMovement(tx, adminCtx, {
+        type: MovementType.ISSUE,
+        lines: [{ itemId: "item-1", siteId: "site-1", locationId: "loc-1", qty: "-30" }],
+      }),
+    );
+    expect(h.getBucket()).toMatchObject({ qty: "0.000", costValue: "0.0000" });
+  });
+
+  it("handles zero-cost stock without error and leaves unitCost null", async () => {
+    const h = createInMemoryLedgerHarness();
+
+    await h.runTx((tx) =>
+      postMovement(tx, adminCtx, {
+        type: MovementType.OPENING,
+        lines: [{ itemId: "item-1", siteId: "site-1", locationId: "loc-1", qty: "25" }],
+      }),
+    );
+    expect(h.getBucket()).toMatchObject({ qty: "25.000", costValue: "0.0000" });
+
+    const out = await h.runTx((tx) =>
+      postMovement(tx, adminCtx, {
+        type: MovementType.ISSUE,
+        lines: [{ itemId: "item-1", siteId: "site-1", locationId: "loc-1", qty: "-10" }],
+      }),
+    );
+    expect(out.movement.lines[0]?.unitCost).toBeNull();
+    expect(h.getBucket()).toMatchObject({ qty: "15.000", costValue: "0.0000" });
+  });
+
+  it("handles repeating-decimal averages without rounding residue on full depletion", async () => {
+    const h = createInMemoryLedgerHarness();
+
+    // 3 units @ 33.3333? Use 3 units totaling 100.0000 (100/3 = 33.3333333...)
+    await h.runTx((tx) =>
+      postMovement(tx, adminCtx, {
+        type: MovementType.RECEIPT,
+        lines: [{ itemId: "item-1", siteId: "site-1", locationId: "loc-1", qty: "1", unitCost: "40" }],
+      }),
+    );
+    await h.runTx((tx) =>
+      postMovement(tx, adminCtx, {
+        type: MovementType.RECEIPT,
+        lines: [{ itemId: "item-1", siteId: "site-1", locationId: "loc-1", qty: "2", unitCost: "30" }],
+      }),
+    );
+    expect(h.getBucket()).toMatchObject({ qty: "3.000", costValue: "100.0000" });
+
+    const partial = await h.runTx((tx) =>
+      postMovement(tx, adminCtx, {
+        type: MovementType.ISSUE,
+        lines: [{ itemId: "item-1", siteId: "site-1", locationId: "loc-1", qty: "-1" }],
+      }),
+    );
+    expect(partial.movement.lines[0]?.unitCost).toBe("33.3333");
+    expect(h.getBucket()).toMatchObject({ qty: "2.000", costValue: "66.6667" });
+
+    // Emptying the remaining 2 units clears 66.6667 completely with zero residue
+    const finalOut = await h.runTx((tx) =>
+      postMovement(tx, adminCtx, {
+        type: MovementType.ISSUE,
+        lines: [{ itemId: "item-1", siteId: "site-1", locationId: "loc-1", qty: "-2" }],
+      }),
+    );
+    expect(finalOut.movement.lines[0]?.unitCost).toBe("33.3334");
+    expect(h.getBucket()).toMatchObject({ qty: "0.000", costValue: "0.0000" });
+  });
+
+  it("serializes concurrent outgoing movements and rolls back cost on failed movements", async () => {
+    const h = createInMemoryLedgerHarness();
+
+    await h.runTx((tx) =>
+      postMovement(tx, adminCtx, {
+        type: MovementType.RECEIPT,
+        lines: [{ itemId: "item-1", siteId: "site-1", locationId: "loc-1", qty: "10", unitCost: "50" }],
+      }),
+    );
+
+    const results = await Promise.allSettled([
+      h.runTx((tx) =>
+        postMovement(tx, adminCtx, {
+          type: MovementType.ISSUE,
+          lines: [{ itemId: "item-1", siteId: "site-1", locationId: "loc-1", qty: "-6" }],
+        }),
+      ),
+      h.runTx((tx) =>
+        postMovement(tx, adminCtx, {
+          type: MovementType.ISSUE,
+          lines: [{ itemId: "item-1", siteId: "site-1", locationId: "loc-1", qty: "-6" }],
+        }),
+      ),
+    ]);
+
+    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]?.reason).toBeInstanceOf(InsufficientStockError);
+    expect(h.getBucket()).toMatchObject({ qty: "4.000", costValue: "200.0000" });
+    expect(h.getMovementCount()).toBe(2);
+  });
+
+  it("supports paired REGRADE movements carrying 100% original cost into SECONDS and SCRAP", async () => {
+    const h = createInMemoryLedgerHarness();
+
+    await h.runTx((tx) =>
+      postMovement(tx, adminCtx, {
+        type: MovementType.RECEIPT,
+        lines: [{ itemId: "item-1", siteId: "site-1", locationId: "loc-1", qty: "10", unitCost: "120" }],
+      }),
+    );
+
+    const regradeSeconds = await h.runTx((tx) =>
+      postMovement(tx, adminCtx, {
+        type: MovementType.REGRADE,
+        reasonCode: "BREAKAGE",
+        lines: [
+          { itemId: "item-1", siteId: "site-1", locationId: "loc-1", grade: StockGrade.GOOD, qty: "-3" },
+          {
+            itemId: "item-1",
+            siteId: "site-1",
+            locationId: "loc-1",
+            grade: StockGrade.SECONDS,
+            qty: "3",
+            unitCost: "120",
+          },
+        ],
+      }),
+    );
+
+    expect(regradeSeconds.movement.lines[0]?.unitCost).toBe("120");
+    expect(regradeSeconds.movement.lines[1]?.unitCost).toBe("120");
+    expect(h.getBucket(StockGrade.GOOD)).toMatchObject({ qty: "7.000", costValue: "840.0000" });
+    expect(h.getBucket(StockGrade.SECONDS)).toMatchObject({ qty: "3.000", costValue: "360.0000" });
+
+    // Even SCRAP carries 100% original cost in ledger; R37 statements apply 0% later.
+    await h.runTx((tx) =>
+      postMovement(tx, adminCtx, {
+        type: MovementType.REGRADE,
+        reasonCode: "BREAKAGE",
+        lines: [
+          { itemId: "item-1", siteId: "site-1", locationId: "loc-1", grade: StockGrade.GOOD, qty: "-2" },
+          {
+            itemId: "item-1",
+            siteId: "site-1",
+            locationId: "loc-1",
+            grade: StockGrade.SCRAP,
+            qty: "2",
+            unitCost: "120",
+          },
+        ],
+      }),
+    );
+
+    expect(h.getBucket(StockGrade.GOOD)).toMatchObject({ qty: "5.000", costValue: "600.0000" });
+    expect(h.getBucket(StockGrade.SCRAP)).toMatchObject({ qty: "2.000", costValue: "240.0000" });
+
+    const totalCost = new Decimal(h.getBucket(StockGrade.GOOD)!.costValue)
+      .plus(h.getBucket(StockGrade.SECONDS)!.costValue)
+      .plus(h.getBucket(StockGrade.SCRAP)!.costValue);
+    expect(totalCost.toFixed(4)).toBe("1200.0000");
+  });
+
+  it("reverses a receipt and removes cost without going negative", async () => {
+    const h = createInMemoryLedgerHarness();
+
+    const r1 = await h.runTx((tx) =>
+      postMovement(tx, adminCtx, {
+        type: MovementType.RECEIPT,
+        lines: [{ itemId: "item-1", siteId: "site-1", locationId: "loc-1", qty: "10", unitCost: "50" }],
+      }),
+    );
+    await h.runTx((tx) =>
+      postMovement(tx, adminCtx, {
+        type: MovementType.RECEIPT,
+        lines: [{ itemId: "item-1", siteId: "site-1", locationId: "loc-1", qty: "10", unitCost: "70" }],
+      }),
+    );
+    expect(h.getBucket()).toMatchObject({ qty: "20.000", costValue: "1200.0000" });
+
+    await h.runTx((tx) => reverseMovement(tx, adminCtx, r1.movement.id));
+    expect(h.getBucket()).toMatchObject({ qty: "10.000", costValue: "700.0000" });
   });
 });
