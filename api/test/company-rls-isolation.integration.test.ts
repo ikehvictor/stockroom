@@ -32,6 +32,7 @@ const TENANT_TABLES = [
   "transfer_line",
   "count",
   "count_line",
+  "regrade_request",
 ] as const;
 
 interface SeededLedgerIds {
