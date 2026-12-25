@@ -18,6 +18,7 @@ import { ReceivingPage } from "./pages/ReceivingPage";
 import { StockPage } from "./pages/StockPage";
 import { TransfersPage } from "./pages/TransfersPage";
 import { CountsPage } from "./pages/CountsPage";
+import { RegradesPage } from "./pages/RegradesPage";
 
 function AdminOnly({ children }: { children: ReactNode }) {
   const { session } = useSession();
@@ -48,6 +49,7 @@ function SignedInApp() {
           <Route path="/reservations" element={<ReservationsPage />} />
           <Route path="/transfers" element={<TransfersPage />} />
           <Route path="/counts" element={<CountsPage />} />
+          <Route path="/regrades" element={<RegradesPage />} />
           <Route
             path="/import"
             element={

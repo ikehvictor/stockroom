@@ -41,6 +41,12 @@ const NAV: Array<{ heading: string; entries: NavEntry[] }> = [
         icon: <LayersIcon />,
         roles: ["ADMINISTRATOR", "YARD_SUPERVISOR", "SHOWROOM_MANAGER", "SHOWROOM_STAFF"],
       },
+      {
+        to: "/regrades",
+        label: "Regrades",
+        icon: <LayersIcon />,
+        roles: ["ADMINISTRATOR", "YARD_SUPERVISOR", "SHOWROOM_MANAGER", "VIEWER"],
+      },
     ],
   },
   {

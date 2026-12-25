@@ -2242,6 +2242,29 @@ input:disabled {
   color: #18733b;
 }
 
+.regrade-status-pending {
+  background: #fff1db;
+  color: #945b00;
+}
+
+.regrade-status-approved {
+  background: #e7f6ec;
+  color: #18733b;
+}
+
+.regrade-status-rejected {
+  background: #fdebec;
+  color: #a12632;
+}
+
+.regrade-dialog {
+  margin-top: 16px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2, #f7f8fa);
+}
+
 @media (max-width: 640px) {
   .transfer-stats {
     grid-template-columns: repeat(2, minmax(0, 1fr));
