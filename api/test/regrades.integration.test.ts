@@ -345,7 +345,7 @@ describe("Module 1 (BRD R36): Stock Regrade & Approval PostgreSQL Integration & 
           {
             itemId: boxItemAId,
             fromLocationId: fixture.companyA.sites.yard.mainLocationId,
-            qty: "50",
+            qty: 50,
           },
         ],
       });
