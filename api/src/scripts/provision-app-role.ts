@@ -7,7 +7,7 @@
  * The password is never printed. Safe to run repeatedly.
  */
 import "dotenv/config";
-import pg from "pg";
+import { withStartupClient } from "../lib/startup-client.js";
 
 const APP_ROLE = "stockroom_app";
 
@@ -19,9 +19,7 @@ async function main(): Promise<void> {
     throw new Error("APP_DB_PASSWORD is required and must be at least 24 characters");
   }
 
-  const client = new pg.Client({ connectionString: databaseUrl });
-  await client.connect();
-  try {
+  await withStartupClient(databaseUrl, async (client) => {
     // ALTER ROLE cannot take bind parameters, so quote the password with format(%L) server-side.
     const { rows } = await client.query<{ sql: string }>(
       "SELECT format('ALTER ROLE %I WITH LOGIN PASSWORD %L', $1::text, $2::text) AS sql",
@@ -31,9 +29,7 @@ async function main(): Promise<void> {
     if (!sql) throw new Error("Could not build ALTER ROLE statement");
     await client.query(sql);
     console.log(`Provisioned login for ${APP_ROLE}`);
-  } finally {
-    await client.end();
-  }
+  });
 }
 
 main().catch((err: unknown) => {

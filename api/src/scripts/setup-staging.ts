@@ -10,7 +10,8 @@
  */
 import "dotenv/config";
 import { pathToFileURL } from "node:url";
-import pg from "pg";
+import type pg from "pg";
+import { withStartupClient } from "../lib/startup-client.js";
 
 type SiteKind = "YARD" | "SHOWROOM" | "TRANSIT";
 type Role = "YARD_SUPERVISOR" | "PURCHASE" | "SHOWROOM_MANAGER" | "SHOWROOM_STAFF" | "VIEWER";
@@ -142,14 +143,10 @@ async function main(): Promise<void> {
   const adminLogin = process.env["BOOTSTRAP_ADMIN_LOGIN"]?.trim();
   const databaseUrl = process.env["DATABASE_URL"]?.trim();
   if (!adminLogin || !databaseUrl) throw new Error("BOOTSTRAP_ADMIN_LOGIN and DATABASE_URL are required");
-  const client = new pg.Client({ connectionString: databaseUrl });
-  await client.connect();
-  try {
+  await withStartupClient(databaseUrl, async (client) => {
     const result = await setupStaging(client, adminLogin);
     console.log(result ? `Staging setup: ${JSON.stringify(result)}` : `Staging setup: no Administrator ${adminLogin}; skipping`);
-  } finally {
-    await client.end();
-  }
+  });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
