@@ -8,7 +8,8 @@
  */
 import "dotenv/config";
 import { pathToFileURL } from "node:url";
-import pg from "pg";
+import type pg from "pg";
+import { withStartupClient } from "../lib/startup-client.js";
 
 const DEFAULT_COMPANY = "Staging Company";
 
@@ -71,14 +72,10 @@ async function main(): Promise<void> {
   }
   const databaseUrl = process.env["DATABASE_URL"]?.trim();
   if (!databaseUrl) throw new Error("DATABASE_URL is required");
-  const client = new pg.Client({ connectionString: databaseUrl });
-  await client.connect();
-  try {
+  await withStartupClient(databaseUrl, async (client) => {
     const result = await bootstrapAdmin(client, input);
     console.log(`Bootstrap admin ${input.login}: ${result}`);
-  } finally {
-    await client.end();
-  }
+  });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
