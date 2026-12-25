@@ -135,8 +135,8 @@ const TRANSFER_TYPES: ReadonlySet<MovementType> = new Set([
   MovementType.TRANSFER_SHORT,
 ]);
 
-/** Transfers and counts build their own keys; a caller using one could make a real dispatch look already done. */
-const INTERNAL_KEY = /^(transfer|count-post):/i;
+/** Transfers, counts, and regrades build their own keys; a caller using one could replay or bypass workflows. */
+const INTERNAL_KEY = /^(transfer|count-post|regrade):/i;
 
 function rejectInternalKey(key: string | undefined): void {
   if (key && INTERNAL_KEY.test(key)) {
@@ -219,6 +219,13 @@ export function createLedgerRouter(deps: LedgerRouterDeps): Router {
         throw new LedgerValidationError(
           "transfer_via_transfers_only",
           `${input.type} movements are posted only by dispatching, receiving or closing a transfer`,
+        );
+      }
+      // Regrades must go through /api/v1/regrades so Rule 7 thresholds and approval controls are enforced.
+      if (input.type === MovementType.REGRADE) {
+        throw new LedgerValidationError(
+          "regrade_via_regrades_only",
+          "REGRADE movements are posted only through /api/v1/regrades",
         );
       }
 

@@ -90,6 +90,11 @@ const app = createApp({
     authenticate,
     onStockChanged: (events) => notifyStockChanged(events),
   },
+  regrades: {
+    prisma: appPrisma,
+    authenticate,
+    onStockChanged: (events: Array<{ companyId: string; itemId: string; siteId: string }>) => notifyStockChanged(events),
+  },
 });
 
 const httpServer = createServer(app);
