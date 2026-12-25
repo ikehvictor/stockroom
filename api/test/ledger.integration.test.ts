@@ -822,6 +822,18 @@ describe("Module 3 – Stage 6 Authenticated Ledger & RLS Integration (PostgreSQ
       expect(direct.body.error).toBe("transfer_via_transfers_only");
     }
 
+    // Regrades must go through /api/v1/regrades so Rule 7 approval thresholds are enforced.
+    const directRegrade = await request(app)
+      .post("/api/v1/movements")
+      .set("Authorization", `Bearer ${tokens.a1}`)
+      .send({
+        type: MovementType.REGRADE,
+        reasonCode: "BREAKAGE",
+        lines: [{ itemId: tenantA.itemAId, siteId: tenantA.yardSiteId, qty: "-5" }],
+      });
+    expect(directRegrade.status).toBe(400);
+    expect(directRegrade.body.error).toBe("regrade_via_regrades_only");
+
     // Issuing 20 SECONDS fails even though GOOD has plenty
     const overSeconds = await request(app)
       .post("/api/v1/movements")
@@ -1298,5 +1310,131 @@ describe("Module 3 – Stage 6 Authenticated Ledger & RLS Integration (PostgreSQ
     });
     expect(adjustment?.lines).toHaveLength(1);
     expect(adjustment?.lines[0]?.qty.toFixed()).toBe("-5");
+  });
+
+  it("maintains weighted-average StockBalance.costValue across receipts, null-cost receipts, issues, concurrency, rollbacks, and reversals", async () => {
+    const app = makeTestApp();
+    const item = await createIntegrationItem(tenantA, { name: "Cost Accounting Integration Item" });
+
+    const balanceWhere = {
+      companyId_itemId_siteId_locationId_grade_lengthMm: {
+        companyId: tenantA.companyId,
+        itemId: item.id,
+        siteId: tenantA.yardSiteId,
+        locationId: tenantA.yardMainLocId,
+        grade: StockGrade.GOOD,
+        lengthMm: 0,
+      },
+    };
+
+    // 1. Receipt 10 @ 100 + Receipt 10 @ 200 -> weighted average 150 (costValue 3000.0000)
+    await request(app)
+      .post("/api/v1/movements")
+      .set("Authorization", `Bearer ${tokens.a1}`)
+      .send({
+        type: MovementType.RECEIPT,
+        lines: [{ itemId: item.id, siteId: tenantA.yardSiteId, qty: "10", unitCost: "100" }],
+      })
+      .expect(201);
+
+    await request(app)
+      .post("/api/v1/movements")
+      .set("Authorization", `Bearer ${tokens.a1}`)
+      .send({
+        type: MovementType.RECEIPT,
+        lines: [{ itemId: item.id, siteId: tenantA.yardSiteId, qty: "10", unitCost: "200" }],
+      })
+      .expect(201);
+
+    // Null-cost receipt adds 10 units at 0 cost -> qty 30, costValue 3000.0000 (avg 100)
+    await request(app)
+      .post("/api/v1/movements")
+      .set("Authorization", `Bearer ${tokens.a1}`)
+      .send({
+        type: MovementType.RECEIPT,
+        lines: [{ itemId: item.id, siteId: tenantA.yardSiteId, qty: "10" }],
+      })
+      .expect(201);
+
+    let balance = await adminPrisma.stockBalance.findUniqueOrThrow({ where: balanceWhere });
+    expect(balance.qty.toFixed(3)).toBe("30.000");
+    expect(balance.costValue.toFixed(4)).toBe("3000.0000");
+
+    // 2. Partial issue deducts average cost (100/unit) and stores MovementLine.unitCost
+    const issueRes = await request(app)
+      .post("/api/v1/movements")
+      .set("Authorization", `Bearer ${tokens.a1}`)
+      .send({
+        type: MovementType.ISSUE,
+        lines: [{ itemId: item.id, siteId: tenantA.yardSiteId, qty: "-12" }],
+      });
+    expect(issueRes.status).toBe(201);
+    expect(issueRes.body.lines[0].unitCost).toBe("100");
+
+    balance = await adminPrisma.stockBalance.findUniqueOrThrow({ where: balanceWhere });
+    expect(balance.qty.toFixed(3)).toBe("18.000");
+    expect(balance.costValue.toFixed(4)).toBe("1800.0000");
+
+    // 3. Failed over-issue rolls back qty and costValue
+    await request(app)
+      .post("/api/v1/movements")
+      .set("Authorization", `Bearer ${tokens.a1}`)
+      .send({
+        type: MovementType.ISSUE,
+        lines: [{ itemId: item.id, siteId: tenantA.yardSiteId, qty: "-50" }],
+      })
+      .expect(409);
+
+    balance = await adminPrisma.stockBalance.findUniqueOrThrow({ where: balanceWhere });
+    expect(balance.qty.toFixed(3)).toBe("18.000");
+    expect(balance.costValue.toFixed(4)).toBe("1800.0000");
+
+    // 4. Reversal of outgoing issue restores qty and costValue
+    await request(app)
+      .post(`/api/v1/movements/${issueRes.body.id}/reverse`)
+      .set("Authorization", `Bearer ${tokens.a1}`)
+      .send({})
+      .expect(201);
+
+    balance = await adminPrisma.stockBalance.findUniqueOrThrow({ where: balanceWhere });
+    expect(balance.qty.toFixed(3)).toBe("30.000");
+    expect(balance.costValue.toFixed(4)).toBe("3000.0000");
+
+    // 5. Concurrent issues against 30 units: only one -20 succeeds cleanly under row lock
+    const [concurrentA, concurrentB] = await Promise.all([
+      request(app)
+        .post("/api/v1/movements")
+        .set("Authorization", `Bearer ${tokens.a1}`)
+        .send({
+          type: MovementType.ISSUE,
+          lines: [{ itemId: item.id, siteId: tenantA.yardSiteId, qty: "-20" }],
+        }),
+      request(app)
+        .post("/api/v1/movements")
+        .set("Authorization", `Bearer ${tokens.a1}`)
+        .send({
+          type: MovementType.ISSUE,
+          lines: [{ itemId: item.id, siteId: tenantA.yardSiteId, qty: "-20" }],
+        }),
+    ]);
+    expect([concurrentA.status, concurrentB.status].sort()).toEqual([201, 409]);
+
+    balance = await adminPrisma.stockBalance.findUniqueOrThrow({ where: balanceWhere });
+    expect(balance.qty.toFixed(3)).toBe("10.000");
+    expect(balance.costValue.toFixed(4)).toBe("1000.0000");
+
+    // 6. Full bucket depletion removes all remaining costValue cleanly
+    await request(app)
+      .post("/api/v1/movements")
+      .set("Authorization", `Bearer ${tokens.a1}`)
+      .send({
+        type: MovementType.ISSUE,
+        lines: [{ itemId: item.id, siteId: tenantA.yardSiteId, qty: "-10" }],
+      })
+      .expect(201);
+
+    balance = await adminPrisma.stockBalance.findUniqueOrThrow({ where: balanceWhere });
+    expect(balance.qty.toFixed(3)).toBe("0.000");
+    expect(balance.costValue.toFixed(4)).toBe("0.0000");
   });
 });

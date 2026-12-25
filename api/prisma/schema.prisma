@@ -89,6 +89,7 @@ model Company {
   poLines           PoLine[]
   receipts          Receipt[]
   receiptLines      ReceiptLine[]
+  regradeRequests   RegradeRequest[]
 }
 
 // ---------------------------------------------------------------------------
@@ -116,6 +117,7 @@ model Site {
   movementLines     MovementLine[]
   stockBalances     StockBalance[]
   purchaseOrders    PurchaseOrder[]
+  regradeRequests   RegradeRequest[]
 
   @@unique([id, companyId])
   @@unique([companyId, code])
@@ -139,6 +141,7 @@ model Location {
   stockBalances     StockBalance[]
   counts            Count[]
   transferLinesFrom TransferLine[] @relation("TransferLineFromLocation")
+  regradeRequests   RegradeRequest[]
 
   @@unique([id, companyId])
   @@unique([siteId, code])
@@ -167,7 +170,10 @@ model AppUser {
   approvedMovements Movement[]      @relation("MovementApprover")
   purchaseOrders    PurchaseOrder[]
   receipts          Receipt[]
-  countsRejected    Count[]         @relation("CountRejecter")
+  countsRejected    Count[]          @relation("CountRejecter")
+  regradesRequested RegradeRequest[] @relation("RegradeRequester")
+  regradesApproved  RegradeRequest[] @relation("RegradeApprover")
+  regradesRejected  RegradeRequest[] @relation("RegradeRejecter")
 
   @@unique([id, companyId])
   @@index([companyId])
@@ -279,6 +285,7 @@ model Item {
   movementLines     MovementLine[]
   stockBalances     StockBalance[]
   poLines           PoLine[]
+  regradeRequests   RegradeRequest[]
 
   @@unique([id, companyId])
   @@unique([companyId, code])
@@ -541,8 +548,9 @@ model Movement {
   approver   AppUser?       @relation("MovementApprover", fields: [approvedBy, companyId], references: [id, companyId])
   reverses   Movement?      @relation("MovementReversal", fields: [reversesId, companyId], references: [id, companyId])
   reversedBy Movement?      @relation("MovementReversal")
-  lines      MovementLine[]
-  receipt    Receipt?
+  lines          MovementLine[]
+  receipt        Receipt?
+  regradeRequest RegradeRequest?
 
   @@unique([id, companyId])
   @@unique([companyId, idempotencyKey])
@@ -581,7 +589,7 @@ model MovementLine {
 
 /// Current stock balance per bucket (company + item + site + location + grade + length).
 /// Maintained transactionally with movement/movement_line; ledger SUM(qty) remains the source of truth.
-/// Note: costValue is omitted until its decimal precision (design.md 11.2) is confirmed.
+/// `costValue` tracks total bucket cost at numeric(18,4) (ledger weighted-average updates follow in Stage 2).
 model StockBalance {
   id           String     @id @default(uuid())
   companyId    String     @map("company_id")
@@ -593,6 +601,7 @@ model StockBalance {
   tracksPieces Boolean    @default(false) @map("tracks_pieces")
   qty          Decimal    @default(0) @db.Decimal(18, 3)
   pieces       Int        @default(0)
+  costValue    Decimal    @default(0) @map("cost_value") @db.Decimal(18, 4)
   version      Int        @default(0)
   createdAt    DateTime   @default(now()) @map("created_at")
 
@@ -707,4 +716,63 @@ model ReceiptLine {
   @@unique([receiptId, poLineId])
   @@index([companyId, poLineId])
   @@map("receipt_line")
+}
+
+// ---------------------------------------------------------------------------
+// Damaged stock: regrade requests & approval (BRD R36, rule 7)
+// ---------------------------------------------------------------------------
+
+enum RegradeStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+/// Single-item request to convert GOOD stock into SECONDS or SCRAP.
+/// Requests exceeding 20 BOX, 100 KG, or Rs. 10,000 wait in PENDING for an administrator.
+model RegradeRequest {
+  id              String        @id @default(uuid())
+  companyId       String        @map("company_id")
+  siteId          String        @map("site_id")
+  locationId      String        @map("location_id")
+  itemId          String        @map("item_id")
+  fromGrade       StockGrade    @default(GOOD) @map("from_grade")
+  toGrade         StockGrade    @map("to_grade")
+  lengthMm        Int           @default(0) @map("length_mm")
+  qty             Decimal       @db.Decimal(18, 3)
+  pieces          Int?
+  reasonCode      String        @map("reason_code")
+  note            String?
+  boxQty          Decimal?      @map("box_qty") @db.Decimal(18, 3)
+  kgQty           Decimal?      @map("kg_qty") @db.Decimal(18, 3)
+  costValue       Decimal       @default(0) @map("cost_value") @db.Decimal(18, 4)
+  status          RegradeStatus @default(PENDING)
+  requestedBy     String        @map("requested_by")
+  approvedBy      String?       @map("approved_by")
+  rejectedBy      String?       @map("rejected_by")
+  approvedAt      DateTime?     @map("approved_at")
+  rejectedAt      DateTime?     @map("rejected_at")
+  rejectionReason String?       @map("rejection_reason")
+  movementId      String?       @unique @map("movement_id")
+  idempotencyKey  String?       @map("idempotency_key")
+  createdAt       DateTime      @default(now()) @map("created_at")
+  updatedAt       DateTime      @updatedAt @map("updated_at")
+
+  company   Company   @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  site      Site      @relation(fields: [siteId, companyId], references: [id, companyId], onDelete: Restrict)
+  location  Location  @relation(fields: [locationId, companyId], references: [id, companyId], onDelete: Restrict)
+  item      Item      @relation(fields: [itemId, companyId], references: [id, companyId], onDelete: Restrict)
+  requester AppUser   @relation("RegradeRequester", fields: [requestedBy, companyId], references: [id, companyId], onDelete: Restrict)
+  approver  AppUser?  @relation("RegradeApprover", fields: [approvedBy, companyId], references: [id, companyId], onDelete: Restrict)
+  rejecter  AppUser?  @relation("RegradeRejecter", fields: [rejectedBy, companyId], references: [id, companyId], onDelete: Restrict)
+  movement  Movement? @relation(fields: [movementId, companyId], references: [id, companyId], onDelete: Restrict)
+
+  @@unique([id, companyId])
+  @@unique([companyId, idempotencyKey])
+  @@unique([movementId, companyId])
+  @@index([companyId, status, createdAt])
+  @@index([companyId, siteId, status])
+  @@index([companyId, itemId])
+  @@index([companyId, requestedBy])
+  @@map("regrade_request")
 }

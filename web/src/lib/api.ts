@@ -909,3 +909,161 @@ export async function createReceipt(token: string, input: CreateReceiptInput, ke
   });
   return (await res.json()) as ReceiptResult;
 }
+
+/* Regrade requests and approval (BRD R36, rule 7) */
+
+export type RegradeStatus = "PENDING" | "APPROVED" | "REJECTED";
+export type RegradeTargetGrade = "SECONDS" | "SCRAP";
+export type RegradeReasonCode =
+  | "BREAKAGE"
+  | "WASTAGE_IN_CUTTING"
+  | "MISCOUNT"
+  | "FOUND"
+  | "SAMPLE"
+  | "THEFT_SUSPECTED"
+  | "OTHER";
+
+export interface RegradeRequest {
+  id: string;
+  companyId: string;
+  siteId: string;
+  siteCode: string;
+  siteName: string;
+  locationId: string;
+  locationCode: string;
+  itemId: string;
+  itemCode: string;
+  itemName: string;
+  baseUnit: string;
+  tracksPieces: boolean;
+  fromGrade: "GOOD";
+  toGrade: RegradeTargetGrade;
+  lengthMm: number;
+  qty: string;
+  pieces: number | null;
+  reasonCode: string;
+  note: string | null;
+  boxQty: string | null;
+  kgQty: string | null;
+  costValue: string;
+  requiresAdminApproval: boolean;
+  status: RegradeStatus;
+  requestedBy: string;
+  requestedByName: string;
+  approvedBy: string | null;
+  approvedByName: string | null;
+  rejectedBy: string | null;
+  rejectedByName: string | null;
+  approvedAt: string | null;
+  rejectedAt: string | null;
+  rejectionReason: string | null;
+  movementId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RegradeMovementSummary {
+  id: string;
+  seq: string;
+  type: string;
+  reference: string | null;
+  createdAt: string;
+}
+
+export interface CreateRegradeInput {
+  itemId: string;
+  siteId: string;
+  locationId?: string;
+  toGrade: RegradeTargetGrade;
+  lengthMm?: number;
+  unit?: string;
+  qty: string;
+  pieces?: number;
+  reasonCode: RegradeReasonCode;
+  note?: string;
+}
+
+export interface CreateRegradeResult {
+  regrade: RegradeRequest;
+  movement: RegradeMovementSummary | null;
+}
+
+export interface ApproveRegradeResult {
+  regrade: RegradeRequest;
+  movement: RegradeMovementSummary;
+}
+
+export interface RegradeQuery {
+  status?: RegradeStatus;
+  siteId?: string;
+  itemId?: string;
+  limit?: number;
+}
+
+export async function fetchRegrades(
+  token: string,
+  query: RegradeQuery = {},
+  signal?: AbortSignal,
+): Promise<RegradeRequest[]> {
+  const params = new URLSearchParams();
+  if (query.status) params.set("status", query.status);
+  if (query.siteId) params.set("siteId", query.siteId);
+  if (query.itemId) params.set("itemId", query.itemId);
+  if (query.limit !== undefined) params.set("limit", String(query.limit));
+  const qs = params.toString();
+  const res = await getJson<{ regrades: RegradeRequest[] }>(`/api/v1/regrades${qs ? `?${qs}` : ""}`, token, signal);
+  return res.regrades;
+}
+
+export async function fetchRegrade(
+  token: string,
+  regradeId: string,
+  signal?: AbortSignal,
+): Promise<RegradeRequest> {
+  const res = await getJson<{ regrade: RegradeRequest }>(
+    `/api/v1/regrades/${encodeURIComponent(regradeId)}`,
+    token,
+    signal,
+  );
+  return res.regrade;
+}
+
+export async function createRegrade(
+  token: string,
+  input: CreateRegradeInput,
+  key: string,
+): Promise<CreateRegradeResult> {
+  const res = await send("/api/v1/regrades", {
+    method: "POST",
+    token,
+    contentType: "application/json",
+    idempotencyKey: key,
+    body: JSON.stringify(input),
+  });
+  return (await res.json()) as CreateRegradeResult;
+}
+
+export async function approveRegradeRequest(token: string, regradeId: string): Promise<ApproveRegradeResult> {
+  const res = await send(`/api/v1/regrades/${encodeURIComponent(regradeId)}/approve`, {
+    method: "POST",
+    token,
+    contentType: "application/json",
+    body: JSON.stringify({}),
+  });
+  return (await res.json()) as ApproveRegradeResult;
+}
+
+export async function rejectRegradeRequest(
+  token: string,
+  regradeId: string,
+  reason: string,
+): Promise<RegradeRequest> {
+  const res = await send(`/api/v1/regrades/${encodeURIComponent(regradeId)}/reject`, {
+    method: "POST",
+    token,
+    contentType: "application/json",
+    body: JSON.stringify({ reason }),
+  });
+  const body = (await res.json()) as { regrade: RegradeRequest };
+  return body.regrade;
+}

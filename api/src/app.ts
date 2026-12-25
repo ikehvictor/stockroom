@@ -10,6 +10,7 @@ import { createImportsRouter, type ImportsRouterDeps } from "./modules/loader/ro
 import { createReceivingRouter, type ReceivingRouterDeps } from "./modules/receiving/routes.js";
 import { createCountsRouter, type CountsRouterDeps } from "./modules/counts/routers.js";
 import { createTransferRouter, type TransferRouterDeps } from "./modules/transfers/routes.js";
+import { createRegradesRouter, type RegradesRouterDeps } from "./modules/regrades/routes.js";
 
 /** A dependency the health check probes. Resolves when up, rejects when down. */
 export type HealthProbe = () => Promise<unknown>;
@@ -41,6 +42,8 @@ export interface AppDeps {
   counts?: CountsRouterDeps;
   /** Transfers and stock requests router dependencies. */
   transfers?: TransferRouterDeps;
+  /** Regrade requests and approval router dependencies (BRD R36). */
+  regrades?: RegradesRouterDeps;
   /**
    * Number of reverse proxies in front of the API (Express "trust proxy"). Render has one,
    * so the login rate limit sees the caller's IP rather than the proxy's. Leave unset when
@@ -128,6 +131,10 @@ export function createApp(deps: AppDeps): Express {
   }
   if (deps.transfers) {
     app.use("/api/v1", createTransferRouter(deps.transfers));
+  }
+
+  if (deps.regrades) {
+    app.use("/api/v1", createRegradesRouter(deps.regrades));
   }
 
   if (deps.ledger) {
